@@ -1421,7 +1421,7 @@ async def _run_claimed_service(profile: Profile, settings: Settings) -> None:
                 trusted_profile = TrustedProfile(
                     server_origin=settings.server_origin,
                     owner_id=stored_profile.owner_id,
-                    server_version="3.0.3",
+                    server_version=stored_profile.server_version,
                     read_permissions=stored_profile.read_permissions,
                     read_key_sha256=hashlib.sha256(
                         read_key.encode("utf-8")

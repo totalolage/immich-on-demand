@@ -17,7 +17,13 @@ from uuid import UUID
 import httpx
 import trio
 
-from .model import Album, Asset, Person, timestamp_nanoseconds
+from .model import (
+    SUPPORTED_IMMICH_VERSIONS,
+    Album,
+    Asset,
+    Person,
+    timestamp_nanoseconds,
+)
 
 
 CORE_READ_PERMISSIONS = frozenset(
@@ -188,8 +194,11 @@ class ImmichClient:
         if any(type(part) is not int for part in version_parts):
             raise ImmichError("Immich returned an invalid server version")
         version = ".".join(str(part) for part in version_parts)
-        if version != "3.0.3":
-            raise ImmichError(f"Immich 3.0.3 is required, server reports {version}")
+        if version not in SUPPORTED_IMMICH_VERSIONS:
+            supported = " or ".join(SUPPORTED_IMMICH_VERSIONS)
+            raise ImmichError(
+                f"Immich {supported} is required, server reports {version}"
+            )
 
         key_value = await self._json("GET", "api-keys/me")
         permissions_value = key_value.get("permissions")

@@ -1364,6 +1364,10 @@ class CatalogTest(unittest.TestCase):
                 self.assertEqual(catalog.refresh_state(), (1, 1))
 
     def test_trusted_profile_rejects_invalid_authority_fields(self) -> None:
+        self.assertEqual(
+            rich_profile(server_version="3.1.0").server_version,
+            "3.1.0",
+        )
         invalid = (
             {"format_version": 2},
             {"server_origin": "http://photos.example.test"},

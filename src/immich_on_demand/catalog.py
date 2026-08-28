@@ -13,7 +13,14 @@ from typing import Iterable
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from .model import Album, Asset, Person, collision_name, safe_filename
+from .model import (
+    SUPPORTED_IMMICH_VERSIONS,
+    Album,
+    Asset,
+    Person,
+    collision_name,
+    safe_filename,
+)
 
 
 ROOT_INODE = 1
@@ -216,8 +223,8 @@ class TrustedProfile:
         except ValueError as error:
             raise ValueError("trusted profile owner must be a UUID") from error
         object.__setattr__(self, "owner_id", owner_id)
-        if self.server_version != "3.0.3":
-            raise ValueError("trusted profile server version must be 3.0.3")
+        if self.server_version not in SUPPORTED_IMMICH_VERSIONS:
+            raise ValueError("trusted profile server version is unsupported")
         _permissions(self.read_permissions, self.format_version)
         _fingerprint(self.read_key_sha256)
 

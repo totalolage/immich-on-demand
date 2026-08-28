@@ -801,7 +801,7 @@ class ImmichClientTest(unittest.TestCase):
             if path == "/.well-known/immich":
                 return httpx.Response(200, json={"api": {"endpoint": "/api"}})
             if path == "/api/server/version":
-                return httpx.Response(200, json={"major": 3, "minor": 0, "patch": 3})
+                return httpx.Response(200, json={"major": 3, "minor": 1, "patch": 0})
             if path == "/api/api-keys/me":
                 return httpx.Response(
                     200,
@@ -835,12 +835,34 @@ class ImmichClientTest(unittest.TestCase):
             ) as client:
                 session = await client.validate()
                 pages = [page async for page in client.asset_pages(session.owner_id)]
-                self.assertEqual(session.version, "3.0.3")
+                self.assertEqual(session.version, "3.1.0")
                 self.assertEqual(session.media_types, frozenset({".jpg", ".mp4"}))
                 self.assertEqual([page[0].id for page in pages], [ASSET_ID, OTHER_ID])
 
         trio.run(scenario)
         self.assertEqual(seen_pages, [1, 2])
+
+    def test_rejects_unreviewed_server_version(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            responses = {
+                "/.well-known/immich": {"api": {"endpoint": "/api"}},
+                "/api/server/version": {"major": 3, "minor": 1, "patch": 1},
+            }
+            return httpx.Response(200, json=responses[request.url.path])
+
+        async def scenario() -> None:
+            async with ImmichClient(
+                "https://photos.example.test",
+                "secret",
+                transport=httpx.MockTransport(handler),
+            ) as client:
+                with self.assertRaisesRegex(
+                    ImmichError,
+                    "server reports 3.1.1",
+                ):
+                    await client.validate()
+
+        trio.run(scenario)
 
     def test_read_validation_requires_album_and_person_permissions(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:

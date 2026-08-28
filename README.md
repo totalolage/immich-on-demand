@@ -123,7 +123,7 @@ immich-on-demand --profile home auth-check
 immich-on-demand --profile home auth-check --mutation
 ```
 
-The first `auth-check` validates Immich 3.0.3 and the exact read-only permissions. The second command validates the optional mutation key against the configured operations.
+The first `auth-check` validates Immich 3.0.3 or 3.1.0 and the exact read-only permissions. The second command validates the optional mutation key against the configured operations.
 
 The service creates a missing mount directory. An existing mount directory must be empty, owned by the current user, and not a symbolic link.
 
@@ -133,7 +133,7 @@ The development tree can start from trusted cached state after one successful on
 
 Development builds use Immich's bounded generated Preview for every image MIME type, including RAW and HEIF originals. Live Photo stills retain their explicit motion-video relationship across refreshes and Views, but the mount exposes and previews only the still. Composite playback, paired export/upload, and Asset replacement of Live Photos are not implemented.
 
-Partial Hydration remains intentionally absent. Immich 3.0.3 does not promise Range behavior for original downloads or expose a strong byte validator or chunk hashes, so original reads continue to download, validate, and cache the complete file atomically.
+Partial Hydration remains intentionally absent. Supported Immich versions do not promise Range behavior for original downloads or expose a strong byte validator or chunk hashes, so original reads continue to download, validate, and cache the complete file atomically.
 
 Trusted Profile format v1 remains valid for offline startup after namespace migration. The service writes format v2 only after an online refresh validates and publishes both Album and People relations with the rich six-scope read key.
 

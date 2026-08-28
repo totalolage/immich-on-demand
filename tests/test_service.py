@@ -83,11 +83,13 @@ def selected_profile(root: Path, profile_id: str = "home") -> Profile:
     )
 
 
-def trusted_profile(read_key: str = "read") -> TrustedProfile:
+def trusted_profile(
+    read_key: str = "read", *, server_version: str = "3.0.3"
+) -> TrustedProfile:
     return TrustedProfile(
         "https://photos.example.test",
         OWNER_ID,
-        "3.0.3",
+        server_version,
         frozenset({"user.read", "asset.read", "asset.view", "asset.download"}),
         hashlib.sha256(read_key.encode()).hexdigest(),
     )
@@ -2207,7 +2209,7 @@ class ServiceTest(unittest.TestCase):
                 root,
                 block_preview=False,
                 read_validation_error=ImmichUnavailableError("unreachable"),
-                trusted_profile=trusted_profile(),
+                trusted_profile=trusted_profile(server_version="3.1.0"),
             )
             settings = Settings(
                 "https://photos.example.test",
