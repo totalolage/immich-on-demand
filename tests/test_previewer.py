@@ -104,7 +104,7 @@ class PreviewerTest(unittest.TestCase):
                 aliases = (
                     PurePosixPath("All") / item.name,
                     PurePosixPath("Albums", "Summer") / item.name,
-                    PurePosixPath("Favorites") / item.name,
+                    PurePosixPath("People", "Alice") / item.name,
                 )
                 catalog = PreviewCatalog([item], {item.asset.id: aliases})
                 fetched: list[str] = []
@@ -189,7 +189,7 @@ class PreviewerTest(unittest.TestCase):
                 item = entry(1)
                 aliases = (
                     PurePosixPath("All") / item.name,
-                    PurePosixPath("Favorites") / item.name,
+                    PurePosixPath("Albums", "Summer") / item.name,
                 )
                 catalog = PreviewCatalog([item], {item.asset.id: aliases})
                 stale_source = root / "mount" / aliases[1]

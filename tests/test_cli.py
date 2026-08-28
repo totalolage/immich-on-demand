@@ -32,7 +32,7 @@ def profile(root: Path, profile_id: str = "home") -> Profile:
 
 
 class CliTest(unittest.TestCase):
-    def test_mutation_auth_check_uses_the_upload_only_secret_and_scope(self) -> None:
+    def test_mutation_auth_check_uses_the_write_secret_and_scope(self) -> None:
         selected = profile(Path("/profile"))
         configured = Settings("https://photos.example.test", Path("/Photos"))
         with (

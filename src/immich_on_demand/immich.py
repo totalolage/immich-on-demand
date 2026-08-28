@@ -25,7 +25,8 @@ CORE_READ_PERMISSIONS = frozenset(
 )
 READ_PERMISSIONS = CORE_READ_PERMISSIONS | {"album.read", "person.read"}
 UPLOAD_PERMISSIONS = CORE_READ_PERMISSIONS | {"asset.upload"}
-MUTATION_PERMISSIONS = UPLOAD_PERMISSIONS | {"asset.copy", "asset.delete"}
+WRITE_PERMISSIONS = UPLOAD_PERMISSIONS | {"asset.update"}
+MUTATION_PERMISSIONS = WRITE_PERMISSIONS | {"asset.copy", "asset.delete"}
 LOGGER = logging.getLogger(__name__)
 UPLOAD_MARKER_KEY = "immich-on-demand.upload"
 UPLOAD_RETRY_STATUSES = frozenset({408, 425, 429}) | frozenset(range(500, 600))
@@ -569,6 +570,23 @@ class ImmichClient:
         )
         if response.status_code != 204 or response.content:
             raise ImmichResponseError("Immich returned an invalid album copy response")
+
+    async def favorite(self, asset_id: str, value: bool) -> None:
+        if not isinstance(asset_id, str):
+            raise ValueError("asset ID must be a canonical UUID")
+        try:
+            canonical_asset_id = str(UUID(asset_id))
+        except ValueError as error:
+            raise ValueError("asset ID must be a canonical UUID") from error
+        if canonical_asset_id != asset_id or type(value) is not bool:
+            raise ValueError("favorite update is invalid")
+        response = await self._request(
+            "PUT",
+            "assets",
+            json={"ids": [asset_id], "isFavorite": value},
+        )
+        if response.status_code != 204 or response.content:
+            raise ImmichResponseError("Immich returned an invalid favorite response")
 
     async def upload(
         self,

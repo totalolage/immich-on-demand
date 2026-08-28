@@ -29,6 +29,10 @@ class DesktopTest(unittest.TestCase):
                     await run_action(profile, "refresh"),
                     {"scheduled": True},
                 )
+                self.assertEqual(
+                    await run_action(profile, "disable"),
+                    {"scheduled": True},
+                )
                 uri = "file:///home/user/Immich/photo.jpg"
                 self.assertEqual(
                     await run_action(profile, "evict", uri),
@@ -68,6 +72,7 @@ class DesktopTest(unittest.TestCase):
                 [
                     call(runtime / "control.sock", 1, "status", {}),
                     call(runtime / "control.sock", 1, "refresh", {}),
+                    call(runtime / "control.sock", 1, "disable", {}),
                     call(
                         runtime / "control.sock",
                         1,
@@ -139,6 +144,7 @@ class DesktopTest(unittest.TestCase):
                 ("evict", None),
                 ("evict", "https://photos.example.test/photo.jpg"),
                 ("refresh", "file:///Photos/photo.jpg"),
+                ("disable", "file:///Photos/photo.jpg"),
                 ("describe", []),
                 ("describe", ["https://photos.example.test/photo.jpg"]),
                 ("describe", ["file:///Photos/photo.jpg"] * 65),

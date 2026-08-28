@@ -105,6 +105,7 @@ class ImmichFilesystem(pyfuse3.Operations):
         self._staged_names: dict[str, _StagedFile] = {}
         self._staged_jobs: dict[str, _StagedFile] = {}
         self._namespace_lock = trio.Lock()
+        self._accepting_mutations = True
         for job in upload_queue.list():
             if (
                 job.server_origin == server_origin
@@ -154,6 +155,28 @@ class ImmichFilesystem(pyfuse3.Operations):
         handle = self._next_handle
         self._next_handle += 1
         return handle
+
+    async def stop_mutations(self) -> None:
+        self._accepting_mutations = False
+        async with self._namespace_lock:
+            for staged in tuple(self._staged_inodes.values()):
+                async with staged.lock:
+                    if staged.draft is None:
+                        continue
+                    descriptor = staged.descriptor
+                    blocked = await trio.to_thread.run_sync(
+                        self.upload_queue.block_writing,
+                        staged.draft,
+                        UploadErrorCode.INTERRUPTED_WRITE,
+                    )
+                    staged.draft = None
+                    staged.sealed = blocked
+                    staged.closed = True
+                    self._staged_names.pop(staged.name, None)
+                    try:
+                        os.close(descriptor)
+                    except OSError:
+                        pass
 
     @staticmethod
     def _access(flags: int) -> tuple[bool, bool]:
@@ -354,6 +377,8 @@ class ImmichFilesystem(pyfuse3.Operations):
         async with staged.lock:
             if staged.closed:
                 raise pyfuse3.FUSEError(errno.ENOENT)
+            if writable and not self._accepting_mutations:
+                raise pyfuse3.FUSEError(errno.EROFS)
             if staged.sealed is not None:
                 if writable or flags & (os.O_APPEND | os.O_TRUNC):
                     raise pyfuse3.FUSEError(errno.EROFS)
@@ -524,6 +549,8 @@ class ImmichFilesystem(pyfuse3.Operations):
         flags: int,
         ctx: pyfuse3.RequestContext,
     ) -> tuple[pyfuse3.FileInfo, pyfuse3.EntryAttributes]:
+        if not self._accepting_mutations:
+            raise pyfuse3.FUSEError(errno.EROFS)
         parent = self._node(parent_inode)
         if isinstance(parent, CatalogFile):
             raise pyfuse3.FUSEError(errno.ENOTDIR)
@@ -533,6 +560,8 @@ class ImmichFilesystem(pyfuse3.Operations):
             raise pyfuse3.FUSEError(errno.EROFS)
         decoded = self._name(name)
         async with self._namespace_lock:
+            if not self._accepting_mutations:
+                raise pyfuse3.FUSEError(errno.EROFS)
             try:
                 queued_name = any(
                     job.requested_name == decoded
@@ -574,6 +603,8 @@ class ImmichFilesystem(pyfuse3.Operations):
             return pyfuse3.FileInfo(fh=handle, direct_io=True), self._attributes(inode)
 
     async def write(self, fh: int, off: int, buf: bytes) -> int:
+        if not self._accepting_mutations:
+            raise pyfuse3.FUSEError(errno.EROFS)
         staged_handle = self._staged_handles.get(fh)
         if staged_handle is None or not staged_handle.writable:
             raise pyfuse3.FUSEError(errno.EBADF)
@@ -662,6 +693,8 @@ class ImmichFilesystem(pyfuse3.Operations):
     async def unlink(
         self, parent_inode: int, name: bytes, ctx: pyfuse3.RequestContext
     ) -> None:
+        if not self._accepting_mutations:
+            raise pyfuse3.FUSEError(errno.EROFS)
         parent = self._node(parent_inode)
         if isinstance(parent, CatalogFile):
             raise pyfuse3.FUSEError(errno.ENOTDIR)
@@ -716,6 +749,8 @@ class ImmichFilesystem(pyfuse3.Operations):
         fh: int | None,
         ctx: pyfuse3.RequestContext,
     ) -> pyfuse3.EntryAttributes:
+        if not self._accepting_mutations:
+            raise pyfuse3.FUSEError(errno.EROFS)
         staged_handle = self._staged_handles.get(fh) if fh is not None else None
         if fh is not None and staged_handle is None:
             self._remote(inode)
@@ -774,6 +809,8 @@ class ImmichFilesystem(pyfuse3.Operations):
         flags: int,
         ctx: pyfuse3.RequestContext,
     ) -> None:
+        if not self._accepting_mutations:
+            raise pyfuse3.FUSEError(errno.EROFS)
         if flags:
             raise pyfuse3.FUSEError(errno.EINVAL)
         old_parent = self._node(parent_inode_old)

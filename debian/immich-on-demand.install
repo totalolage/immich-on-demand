@@ -1,8 +1,11 @@
 packaging/immich-on-demand.service usr/lib/systemd/user/
 packaging/immich-on-demand@.service usr/lib/systemd/user/
 packaging/net.kalny.ImmichOnDemand.desktop usr/share/applications/
+packaging/net.kalny.ImmichOnDemand-autostart.desktop etc/xdg/autostart/
 packaging/immich-on-demand-nautilus.py usr/share/nautilus-python/extensions/
 packaging/icons/immich-on-demand.svg usr/share/icons/hicolor/scalable/apps/
+packaging/icons/immich-on-demand-offline.svg usr/share/icons/hicolor/scalable/apps/
+packaging/icons/immich-on-demand-attention.svg usr/share/icons/hicolor/scalable/apps/
 packaging/icons/immich-on-demand-busy.svg usr/share/icons/hicolor/scalable/emblems/
 packaging/icons/immich-on-demand-cached.svg usr/share/icons/hicolor/scalable/emblems/
 packaging/icons/immich-on-demand-pinned.svg usr/share/icons/hicolor/scalable/emblems/

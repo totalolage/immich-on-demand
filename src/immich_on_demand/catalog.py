@@ -17,13 +17,11 @@ from .model import Album, Asset, Person, collision_name, safe_filename
 
 
 ROOT_INODE = 1
-_NAMESPACE_FORMAT = 1
+_NAMESPACE_FORMAT = 3
 _FIXED_DIRECTORIES = (
     ("view:all", "All", True),
     ("view:albums", "Albums", False),
-    ("view:favorites", "Favorites", False),
     ("view:people", "People", False),
-    ("view:date", "by Date", False),
 )
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _CORE_READ_PERMISSIONS = frozenset(
@@ -369,6 +367,22 @@ class Catalog:
                     "INSERT INTO metadata(key, value) VALUES ('namespace_format', ?)",
                     (_NAMESPACE_FORMAT,),
                 )
+        elif version[0] in {1, 2}:
+            with self._connection:
+                self._connection.execute("DELETE FROM namespace_links")
+                self._connection.execute(
+                    "DELETE FROM namespace_directories "
+                    "WHERE identity IN ('view:date', 'view:favorites') "
+                    "OR identity LIKE 'date:%'"
+                )
+                self._ensure_fixed_directories()
+                self._replace_namespace()
+                self._connection.execute(
+                    "UPDATE metadata SET value = ? WHERE key = 'namespace_format'",
+                    (_NAMESPACE_FORMAT,),
+                )
+                if not self._namespace_is_valid():
+                    raise ValueError("catalog namespace migration failed")
         elif type(version[0]) is not int or version[0] != _NAMESPACE_FORMAT:
             raise ValueError("catalog namespace format is unsupported")
 
@@ -584,7 +598,6 @@ class Catalog:
             else:
                 for asset_id in {*changed_ids, *changed_relation_ids}:
                     self._project_asset(asset_id)
-                self._refresh_date_activity()
             if not self._live_photo_relationships_are_valid():
                 raise ValueError("catalog contains an invalid Live Photo relationship")
             self._connection.execute("DELETE FROM incoming_assets")
@@ -833,7 +846,7 @@ class Catalog:
                 self._store_trusted_profile(profile)
 
     @staticmethod
-    def _date_parts(value: object) -> tuple[str, str, str] | None:
+    def _validate_local_date(value: object) -> None:
         if value is None:
             return None
         if not isinstance(value, str):
@@ -844,7 +857,6 @@ class Catalog:
             raise ValueError("catalog asset local date is invalid") from error
         if parsed.isoformat() != value:
             raise ValueError("catalog asset local date is invalid")
-        return f"{parsed.year:04d}", f"{parsed.month:02d}", f"{parsed.day:02d}"
 
     def _directory_inode(self, identity: str) -> int:
         row = self._connection.execute(
@@ -863,22 +875,8 @@ class Catalog:
             return
         if type(row["is_favorite"]) is not int or row["is_favorite"] not in {0, 1}:
             raise ValueError("catalog asset favorite state is invalid")
+        self._validate_local_date(row["local_date"])
         directory_inodes = [self._directory_inode("view:all")]
-        if row["is_favorite"]:
-            directory_inodes.append(self._directory_inode("view:favorites"))
-        parts = self._date_parts(row["local_date"])
-        if parts is not None:
-            year, month, day = parts
-            parent = self._directory_inode("view:date")
-            parent = self._ensure_directory(f"date:{year}", parent, year)
-            parent = self._ensure_directory(
-                f"date:{year}-{month}", parent, month
-            )
-            directory_inodes.append(
-                self._ensure_directory(
-                    f"date:{year}-{month}-{day}", parent, day
-                )
-            )
         directory_inodes.extend(
             row["directory_inode"]
             for row in self._connection.execute(
@@ -921,9 +919,6 @@ class Catalog:
 
     def _replace_namespace(self) -> None:
         self._connection.execute("DELETE FROM namespace_links")
-        self._connection.execute(
-            "UPDATE namespace_directories SET active = 0 WHERE identity LIKE 'date:%'"
-        )
         asset_ids = [
             row["id"]
             for row in self._connection.execute(
@@ -937,38 +932,6 @@ class Catalog:
         ]
         for asset_id in asset_ids:
             self._project_asset(asset_id)
-        self._refresh_date_activity()
-
-    def _refresh_date_activity(self) -> None:
-        rows = self._connection.execute(
-            "SELECT inode, parent_inode FROM namespace_directories WHERE identity LIKE 'date:%'"
-        ).fetchall()
-        parents = {row["inode"]: row["parent_inode"] for row in rows}
-        active = {
-            row["directory_inode"]
-            for row in self._connection.execute(
-                """
-                SELECT DISTINCT links.directory_inode
-                  FROM namespace_links AS links
-                  JOIN namespace_directories AS directories
-                    ON directories.inode = links.directory_inode
-                 WHERE directories.identity LIKE 'date:%'
-                """
-            )
-        }
-        pending = list(active)
-        while pending:
-            parent = parents.get(pending.pop())
-            if parent in parents and parent not in active:
-                active.add(parent)
-                pending.append(parent)
-        self._connection.execute(
-            "UPDATE namespace_directories SET active = 0 WHERE identity LIKE 'date:%'"
-        )
-        self._connection.executemany(
-            "UPDATE namespace_directories SET active = 1 WHERE inode = ?",
-            ((inode,) for inode in sorted(active)),
-        )
 
     def node(self, inode: int) -> CatalogNode | None:
         if type(inode) is not int or inode < ROOT_INODE:
@@ -1288,8 +1251,7 @@ class Catalog:
                     SELECT 1 FROM assets AS still
                      WHERE still.live_photo_video_id = assets.id
                 )
-                OR (directories.identity NOT IN ('view:all', 'view:favorites')
-                    AND directories.identity NOT LIKE 'date:%-%-%'
+                OR (directories.identity != 'view:all'
                     AND directories.identity NOT LIKE 'album:%'
                     AND directories.identity NOT LIKE 'person:%')
              LIMIT 1
@@ -1338,13 +1300,12 @@ class Catalog:
             expected: set[str] = set()
             if visible:
                 expected.add("view:all")
-                if row["is_favorite"] == 1:
-                    expected.add("view:favorites")
-                elif row["is_favorite"] != 0:
+                if row["is_favorite"] not in {0, 1}:
                     return False
-                parts = self._date_parts(row["local_date"])
-                if parts is not None:
-                    expected.add(f"date:{'-'.join(parts)}")
+                try:
+                    self._validate_local_date(row["local_date"])
+                except ValueError:
+                    return False
                 expected.update(
                     item["identity"]
                     for item in self._connection.execute(
@@ -1365,7 +1326,7 @@ class Catalog:
         ).fetchall()
         if any(
             not row["identity"].startswith(
-                ("view:", "date:", "album:", "person:")
+                ("view:", "album:", "person:")
             )
             for row in all_directories
         ):
@@ -1395,49 +1356,6 @@ class Catalog:
                     or safe_filename(row["name"], stable_id) != row["name"]
                 ):
                     return False
-        date_rows = [
-            row for row in all_directories if row["identity"].startswith("date:")
-        ]
-        for row in date_rows:
-            parts = row["identity"].removeprefix("date:").split("-")
-            if len(parts) not in {1, 2, 3}:
-                return False
-            try:
-                year = int(parts[0])
-                month = int(parts[1]) if len(parts) >= 2 else 1
-                day = int(parts[2]) if len(parts) == 3 else 1
-                date(year, month, day)
-            except (TypeError, ValueError):
-                return False
-            if any(
-                len(part) != width or not part.isascii() or not part.isdigit()
-                for part, width in zip(parts, (4, 2, 2)[: len(parts)], strict=True)
-            ):
-                return False
-            parent_identity = (
-                "view:date"
-                if len(parts) == 1
-                else f"date:{'-'.join(parts[:-1])}"
-            )
-            parent = by_identity.get(parent_identity)
-            if (
-                parent is None
-                or row["parent_inode"] != parent["inode"]
-                or row["name"] != parts[-1]
-                or row["mutation_root"] != 0
-            ):
-                return False
-            has_live_child = self._connection.execute(
-                "SELECT 1 FROM namespace_directories WHERE parent_inode = ? AND active = 1 LIMIT 1",
-                (row["inode"],),
-            ).fetchone()
-            has_link = self._connection.execute(
-                "SELECT 1 FROM namespace_links WHERE directory_inode = ? LIMIT 1",
-                (row["inode"],),
-            ).fetchone()
-            should_be_active = has_live_child is not None or has_link is not None
-            if bool(row["active"]) != should_be_active:
-                return False
         return True
 
     def refresh_state(self) -> tuple[int, int]:
@@ -1466,6 +1384,26 @@ class Catalog:
         UUID(asset_id)
         with self._connection:
             self._connection.execute("DELETE FROM pins WHERE asset_id = ?", (asset_id,))
+
+    def set_favorite(self, asset_id: str, value: bool) -> CatalogAsset:
+        asset_id = self._canonical_id(asset_id, "asset id")
+        if type(value) is not bool:
+            raise ValueError("favorite state must be a boolean")
+        with self._connection:
+            if self._standalone_row(asset_id, trashed=False) is None:
+                raise ValueError("favorite asset is not visible")
+            self._connection.execute(
+                "UPDATE assets SET is_favorite = ? WHERE id = ?",
+                (int(value), asset_id),
+            )
+            row = self._connection.execute(
+                "SELECT * FROM assets WHERE id = ?", (asset_id,)
+            ).fetchone()
+        assert row is not None
+        return self._catalog_asset(row)
+
+    def revision(self) -> int:
+        return self._connection.total_changes
 
     def stats(self) -> CatalogStats:
         row = self._connection.execute(
@@ -1589,7 +1527,6 @@ class Catalog:
             )
             for asset_id in {asset.id, *relationship_ids}:
                 self._project_asset(asset_id)
-            self._refresh_date_activity()
             inserted = self._connection.execute(
                 "SELECT * FROM assets WHERE id = ?", (asset.id,)
             ).fetchone()
@@ -1655,7 +1592,7 @@ class Catalog:
                 or candidate.live_photo_video_id != old["live_photo_video_id"]
             ):
                 raise ValueError("replacement candidate changed mounted View state")
-            self._date_parts(candidate.local_date)
+            self._validate_local_date(candidate.local_date)
             if self._connection.execute(
                 "SELECT 1 FROM assets WHERE id = ?", (candidate_id,)
             ).fetchone() is not None:
@@ -1787,7 +1724,6 @@ class Catalog:
             if updated.rowcount != 1:
                 raise KeyError(asset_id)
             self._project_asset(asset_id)
-            self._refresh_date_activity()
 
     def mark_restored(self, asset_id: str) -> None:
         with self._connection:
@@ -1797,7 +1733,6 @@ class Catalog:
             if updated.rowcount != 1:
                 raise KeyError(asset_id)
             self._project_asset(asset_id)
-            self._refresh_date_activity()
 
     @staticmethod
     def _catalog_asset(row: sqlite3.Row) -> CatalogAsset:

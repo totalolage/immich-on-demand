@@ -22,6 +22,7 @@ from immich_on_demand.immich import (
     MUTATION_PERMISSIONS,
     READ_PERMISSIONS,
     UPLOAD_PERMISSIONS,
+    WRITE_PERMISSIONS,
 )
 from immich_on_demand.model import Album, Asset, Person
 
@@ -86,13 +87,50 @@ def person(
 
 
 class ImmichClientTest(unittest.TestCase):
-    def test_mutation_permissions_add_copy_only_to_destructive_uploads(self) -> None:
+    def test_mutation_permissions_keep_rich_reads_separate_from_writes(self) -> None:
+        self.assertEqual(
+            WRITE_PERMISSIONS,
+            UPLOAD_PERMISSIONS | {"asset.update"},
+        )
         self.assertEqual(
             MUTATION_PERMISSIONS,
-            UPLOAD_PERMISSIONS | {"asset.copy", "asset.delete"},
+            WRITE_PERMISSIONS | {"asset.copy", "asset.delete"},
         )
         self.assertTrue(
             MUTATION_PERMISSIONS.isdisjoint({"album.read", "person.read"})
+        )
+
+    def test_favorite_updates_exactly_one_asset(self) -> None:
+        requests: list[tuple[str, str, bytes]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append((request.method, request.url.path, request.read()))
+            return httpx.Response(204)
+
+        async def scenario() -> None:
+            async with ImmichClient(
+                "https://photos.example.test",
+                "secret",
+                transport=httpx.MockTransport(handler),
+            ) as client:
+                await client.favorite(ASSET_ID, True)
+                await client.favorite(ASSET_ID, False)
+
+        trio.run(scenario)
+        self.assertEqual(
+            requests,
+            [
+                (
+                    "PUT",
+                    "/api/assets",
+                    b'{"ids":["12345678-1234-4234-8234-123456789abc"],"isFavorite":true}',
+                ),
+                (
+                    "PUT",
+                    "/api/assets",
+                    b'{"ids":["12345678-1234-4234-8234-123456789abc"],"isFavorite":false}',
+                ),
+            ],
         )
 
     def test_people_validates_paginates_and_sorts_the_inventory(self) -> None:

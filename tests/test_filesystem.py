@@ -130,7 +130,74 @@ class FilesystemTest(unittest.TestCase):
         )
         return filesystem, queue
 
-    def test_multiview_metadata_reuses_the_asset_inode_without_hydration(self) -> None:
+    def test_stop_mutations_blocks_an_open_draft_and_rejects_new_writes(self) -> None:
+        async def scenario(root: Path) -> None:
+            library = FakeLibrary()
+            filesystem, queue = self.filesystem(library, root / "uploads")
+            all_inode = view_inode(filesystem, "All")
+            handle, _attributes = await filesystem.create(
+                all_inode,
+                b"draft.jpg",
+                0o600,
+                os.O_RDWR,
+                SimpleNamespace(uid=os.getuid(), gid=os.getgid()),
+            )
+            await filesystem.write(handle.fh, 0, b"draft")
+
+            await filesystem.stop_mutations()
+
+            job = queue.list()[0]
+            self.assertEqual(job.state, UploadState.BLOCKED)
+            self.assertEqual(job.error, UploadErrorCode.INTERRUPTED_WRITE)
+            with self.assertRaises(pyfuse3.FUSEError) as write_error:
+                await filesystem.write(handle.fh, 0, b"changed")
+            self.assertEqual(write_error.exception.errno, errno.EROFS)
+            with self.assertRaises(pyfuse3.FUSEError) as create_error:
+                await filesystem.create(
+                    all_inode,
+                    b"other.jpg",
+                    0o600,
+                    os.O_RDWR,
+                    SimpleNamespace(uid=os.getuid(), gid=os.getgid()),
+                )
+            self.assertEqual(create_error.exception.errno, errno.EROFS)
+            await filesystem.release(handle.fh)
+
+        with tempfile.TemporaryDirectory() as directory:
+            trio.run(scenario, Path(directory))
+
+    def test_create_rechecks_the_gate_after_waiting_for_namespace_admission(self) -> None:
+        async def scenario(root: Path) -> None:
+            filesystem, queue = self.filesystem(FakeLibrary(), root / "uploads")
+            all_inode = view_inode(filesystem, "All")
+            errors: list[int] = []
+
+            async def create() -> None:
+                try:
+                    await filesystem.create(
+                        all_inode,
+                        b"late.jpg",
+                        0o600,
+                        os.O_RDWR,
+                        SimpleNamespace(uid=os.getuid(), gid=os.getgid()),
+                    )
+                except pyfuse3.FUSEError as error:
+                    errors.append(error.errno)
+
+            await filesystem._namespace_lock.acquire()
+            async with trio.open_nursery() as nursery:
+                nursery.start_soon(create)
+                await trio.lowlevel.checkpoint()
+                filesystem._accepting_mutations = False
+                filesystem._namespace_lock.release()
+
+            self.assertEqual(errors, [errno.EROFS])
+            self.assertEqual(queue.list(), ())
+
+        with tempfile.TemporaryDirectory() as directory:
+            trio.run(scenario, Path(directory))
+
+    def test_namespace_metadata_is_read_only_without_hydration(self) -> None:
         async def scenario(root: Path) -> None:
             library = FakeLibrary()
             filesystem, _ = self.filesystem(library, root / "recovery")
@@ -158,7 +225,7 @@ class FilesystemTest(unittest.TestCase):
 
             self.assertEqual(
                 [name for name, _, _ in replies],
-                [b"Albums", b"All", b"Favorites", b"People", b"by Date"],
+                [b"Albums", b"All", b"People"],
             )
             all_attributes = await filesystem.lookup(
                 pyfuse3.ROOT_INODE, b"All", None  # type: ignore[arg-type]
@@ -166,27 +233,7 @@ class FilesystemTest(unittest.TestCase):
             file_attributes = await filesystem.lookup(
                 all_attributes.st_ino, b"photo.jpg", None  # type: ignore[arg-type]
             )
-            favorite_attributes = await filesystem.lookup(
-                pyfuse3.ROOT_INODE, b"Favorites", None  # type: ignore[arg-type]
-            )
-            favorite_file = await filesystem.lookup(
-                favorite_attributes.st_ino, b"photo.jpg", None  # type: ignore[arg-type]
-            )
-            by_date = await filesystem.lookup(
-                pyfuse3.ROOT_INODE, b"by Date", None  # type: ignore[arg-type]
-            )
-            year = await filesystem.lookup(
-                by_date.st_ino, b"2026", None  # type: ignore[arg-type]
-            )
-            month = await filesystem.lookup(
-                year.st_ino, b"08", None  # type: ignore[arg-type]
-            )
-            day = await filesystem.lookup(
-                month.st_ino, b"25", None  # type: ignore[arg-type]
-            )
-            dated_file = await filesystem.lookup(
-                day.st_ino, b"photo.jpg", None  # type: ignore[arg-type]
-            )
+            self.assertEqual(stat.S_IMODE(file_attributes.st_mode), 0o400)
             replies.clear()
             with patch(
                 "immich_on_demand.filesystem.pyfuse3.readdir_reply",
@@ -199,19 +246,9 @@ class FilesystemTest(unittest.TestCase):
                 await filesystem.releasedir(all_handle)
             self.assertEqual(
                 replies,
-                [(b"photo.jpg", file_attributes.st_ino, 3)],
+                [(b"photo.jpg", file_attributes.st_ino, 1)],
             )
-            self.assertEqual(
-                {
-                    file_attributes.st_ino,
-                    favorite_file.st_ino,
-                    dated_file.st_ino,
-                },
-                {file_attributes.st_ino},
-            )
-            self.assertEqual(file_attributes.st_nlink, 3)
-            self.assertEqual(favorite_file.st_nlink, 3)
-            self.assertEqual(dated_file.st_nlink, 3)
+            self.assertEqual(file_attributes.st_nlink, 1)
             inode_attributes = await filesystem.getattr(
                 file_attributes.st_ino, None  # type: ignore[arg-type]
             )
@@ -229,11 +266,11 @@ class FilesystemTest(unittest.TestCase):
             all_attributes = await filesystem.lookup(
                 pyfuse3.ROOT_INODE, b"All", None  # type: ignore[arg-type]
             )
-            favorites = await filesystem.lookup(
-                pyfuse3.ROOT_INODE, b"Favorites", None  # type: ignore[arg-type]
+            albums = await filesystem.lookup(
+                pyfuse3.ROOT_INODE, b"Albums", None  # type: ignore[arg-type]
             )
 
-            for parent in (pyfuse3.ROOT_INODE, favorites.st_ino):
+            for parent in (pyfuse3.ROOT_INODE, albums.st_ino):
                 with self.assertRaises(pyfuse3.FUSEError) as denied:
                     await filesystem.create(
                         parent,
@@ -257,7 +294,7 @@ class FilesystemTest(unittest.TestCase):
             self.assertEqual(staged.st_ino, attributes.st_ino)
             with self.assertRaises(pyfuse3.FUSEError) as absent:
                 await filesystem.lookup(
-                    favorites.st_ino, b"new.jpg", None  # type: ignore[arg-type]
+                    albums.st_ino, b"new.jpg", None  # type: ignore[arg-type]
                 )
             self.assertEqual(absent.exception.errno, errno.ENOENT)
 
@@ -552,10 +589,10 @@ class FilesystemTest(unittest.TestCase):
             self.assertEqual(immutable.exception.errno, errno.EROFS)
             await restarted.release(opened.fh)
 
-            favorites = view_inode(restarted, "Favorites")
+            albums = view_inode(restarted, "Albums")
             with self.assertRaises(pyfuse3.FUSEError) as read_only:
                 await restarted.rename(
-                    favorites,
+                    albums,
                     b"photo.jpg",
                     all_inode,
                     b"photo.jpg",
@@ -1263,9 +1300,9 @@ class FilesystemTest(unittest.TestCase):
             library.trash_error = PermissionError("remote deletion disabled")
             filesystem, _ = self.filesystem(library, root / "recovery")
             all_inode = view_inode(filesystem, "All")
-            favorites_inode = view_inode(filesystem, "Favorites")
+            albums_inode = view_inode(filesystem, "Albums")
 
-            for parent in (pyfuse3.ROOT_INODE, favorites_inode):
+            for parent in (pyfuse3.ROOT_INODE, albums_inode):
                 with self.assertRaises(pyfuse3.FUSEError) as read_only:
                     await filesystem.unlink(
                         parent, b"photo.jpg", None  # type: ignore[arg-type]

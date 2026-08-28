@@ -5,7 +5,7 @@ from dataclasses import replace
 import base64
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import tempfile
 from types import SimpleNamespace
@@ -31,13 +31,19 @@ from immich_on_demand.immich import (
     MUTATION_PERMISSIONS,
     ServerSession,
     UploadResult,
-    UPLOAD_PERMISSIONS,
+    WRITE_PERMISSIONS,
 )
 from immich_on_demand.model import Asset
-from immich_on_demand.profiles import Profile, ProfileError
+from immich_on_demand.nautilus_stars import StarChange
+from immich_on_demand.profiles import (
+    Profile,
+    ProfileError,
+    ProfileLifecycle,
+)
 from immich_on_demand.service import (
     FULL_REFRESH_SECONDS,
     _RestoreJob,
+    _apply_star_changes,
     _catalog_file_from_uri,
     _full_refresh,
     _periodic_refresh,
@@ -126,6 +132,8 @@ class ServiceFakes:
         block_restore: bool = False,
         block_reconcile: bool = False,
         read_validation_error: Exception | None = None,
+        mutation_validation_error: Exception | None = None,
+        stop_mutation_error: Exception | None = None,
         trusted_profile: TrustedProfile | None = None,
     ) -> None:
         self.root = root
@@ -142,6 +150,8 @@ class ServiceFakes:
         self.block_restore = block_restore
         self.block_reconcile = block_reconcile
         self.read_validation_error = read_validation_error
+        self.mutation_validation_error = mutation_validation_error
+        self.stop_mutation_error = stop_mutation_error
         self.trusted_profile_value = trusted_profile
         self.events: list[str] = []
         self.clients: list[ServiceFakes.Client] = []
@@ -172,6 +182,11 @@ class ServiceFakes:
         self.upload_retries: list[str] = []
         self.upload_cancellations: list[tuple[str, str, int]] = []
         self.upload_finishes: list[str] = []
+        self.favorite_updates: list[tuple[str, bool]] = []
+        self.favorite_value = False
+        self.lifecycle = ProfileLifecycle.ENABLED
+        self.initial_upload_jobs: list[object] = []
+        self.invalidations: list[tuple[int, bytes, int]] = []
         self.aliases = (Path("All") / "new.jpg",)
         outer = self
 
@@ -186,6 +201,11 @@ class ServiceFakes:
                 outer.events.append(f"validate:{self.key}")
                 if self.key == "read" and outer.read_validation_error is not None:
                     raise outer.read_validation_error
+                if (
+                    self.key == "mutation"
+                    and outer.mutation_validation_error is not None
+                ):
+                    raise outer.mutation_validation_error
                 owner_id = mutation_owner if self.key == "mutation" else OWNER_ID
                 return ServerSession(owner_id, "3.0.3", frozenset({".jpg"}), True)
 
@@ -226,14 +246,34 @@ class ServiceFakes:
             def by_id(self, asset_id: str) -> CatalogAsset | None:
                 return upload_entry() if asset_id == ASSET_ID else None
 
+            def list_visible(self) -> list[CatalogAsset]:
+                entry = upload_entry()
+                return [
+                    CatalogAsset(
+                        replace(entry.asset, is_favorite=outer.favorite_value),
+                        entry.inode,
+                        entry.name,
+                    )
+                ]
+
+            def revision(self) -> int:
+                return int(outer.favorite_value)
+
             def lookup(self, parent: int, name: str):
                 if parent == ROOT_INODE and name == "All":
                     return CatalogDirectory(2, 2, True)
-                if parent == ROOT_INODE and name == "Favorites":
-                    return CatalogDirectory(3, 2, False)
-                if parent == 2 and name == "new.jpg":
+                if parent == ROOT_INODE and name == "Albums":
+                    return CatalogDirectory(3, 3, False)
+                if parent == 3 and name == "Summer":
+                    return CatalogDirectory(4, 2, False)
+                if parent in {2, 4} and name == "new.jpg":
                     entry = upload_entry()
-                    return CatalogFile(entry.asset, entry.inode, entry.name, 1)
+                    return CatalogFile(
+                        replace(entry.asset, is_favorite=outer.favorite_value),
+                        entry.inode,
+                        entry.name,
+                        len(outer.aliases),
+                    )
                 return None
 
             def aliases(self, asset_id: str):
@@ -315,6 +355,13 @@ class ServiceFakes:
                 outer.events.append("mutations-enabled")
                 outer.promoted.set()
 
+            @property
+            def accepting_mutations(self) -> bool:
+                return self.mutation_enabled and "mutations-stopped" not in outer.events
+
+            def stop_accepting_mutations(self) -> None:
+                outer.events.append("mutations-stopped")
+
             def upload_access(self):
                 if not self.mutation_enabled:
                     raise RuntimeError("mutations are disabled")
@@ -337,6 +384,19 @@ class ServiceFakes:
                 outer.restored_ids.append(asset_id)
                 return upload_entry()
 
+            async def remote_favorite(
+                self, entry: CatalogFile, value: bool
+            ) -> CatalogAsset:
+                if not self.mutation_enabled:
+                    raise PermissionError("mutations are disabled")
+                outer.favorite_updates.append((entry.asset.id, value))
+                outer.favorite_value = value
+                return CatalogAsset(
+                    replace(entry.asset, is_favorite=value),
+                    entry.inode,
+                    entry.name,
+                )
+
         class Filesystem:
             def __init__(
                 self,
@@ -353,9 +413,25 @@ class ServiceFakes:
             async def upload_finished(self, job_id: str) -> None:
                 outer.upload_finishes.append(job_id)
 
+            async def stop_mutations(self) -> None:
+                outer.events.append("filesystem-mutations-stopped")
+                if outer.stop_mutation_error is not None:
+                    raise outer.stop_mutation_error
+
+        class Stars:
+            def __init__(self, _mount_path: Path) -> None:
+                outer.events.append("stars")
+                self.initialized = True
+
+            def observe(self):
+                return ()
+
+            def replace(self, _expected):
+                return True
+
         class Queue:
             def __init__(self, path: Path, *, minimum_free_bytes: int) -> None:
-                self.jobs: list[object] = []
+                self.jobs = list(outer.initial_upload_jobs)
                 self.quarantined_count = 0
                 outer.upload_queue = self
                 outer.events.append(f"uploads:{path.relative_to(root)}")
@@ -392,11 +468,23 @@ class ServiceFakes:
                 )
                 self.jobs = [job for job in self.jobs if job.id != job_id]
 
+            def block(self, job_id: str, error: UploadErrorCode):
+                job = self.status(job_id)
+                if job is None:
+                    raise UploadQueueError("unknown upload")
+                job.state = UploadState.BLOCKED
+                job.error = error
+                job.revision += 1
+                if hasattr(job, "next_attempt_ns"):
+                    job.next_attempt_ns = None
+                return job
+
         self.Client = Client
         self.Catalog = Catalog
         self.Cache = Cache
         self.Library = Library
         self.Filesystem = Filesystem
+        self.Stars = Stars
         self.Queue = Queue
 
     def key(self, settings: Settings, purpose: str, *, profile_id: str) -> str:
@@ -407,6 +495,21 @@ class ServiceFakes:
         if self.mutation:
             return "mutation"
         raise RuntimeError("expected one mutation API key in Secret Service, found 0")
+
+    def read_lifecycle(self, profile: Profile) -> ProfileLifecycle:
+        self.assert_profile(profile)
+        return self.lifecycle
+
+    def write_lifecycle(
+        self, profile: Profile, lifecycle: ProfileLifecycle
+    ) -> None:
+        self.assert_profile(profile)
+        self.lifecycle = lifecycle
+        self.events.append(f"lifecycle:{lifecycle.value}")
+
+    def assert_profile(self, profile: Profile) -> None:
+        if profile != self.profile:
+            raise AssertionError("unexpected Profile")
 
     async def refresh(
         self,
@@ -517,7 +620,7 @@ class ServiceFakes:
             self.events.append("control-close")
 
     async def upload_worker(self, *args: object) -> None:
-        self.on_uploaded = args[-2]
+        self.on_uploaded = args[-3]
         await trio.sleep_forever()
 
     def fuse_init(self, filesystem: object, mountpoint: str, options: set[str]) -> None:
@@ -538,6 +641,9 @@ class ServiceFakes:
         self.terminated.set()
         self.stop_main.set()
 
+    def fuse_invalidate(self, parent: int, name: bytes, inode: int) -> None:
+        self.invalidations.append((parent, name, inode))
+
     @contextmanager
     def claim(self, profile: Profile):
         if profile != self.profile or self.claimed_settings is None:
@@ -557,6 +663,7 @@ class ServiceFakes:
             "Library": self.Library,
             "ImmichFilesystem": self.Filesystem,
             "UploadQueue": self.Queue,
+            "NautilusStars": self.Stars,
             "load_api_key": self.key,
             "refresh_catalog": self.refresh,
             "refresh_catalog_incremental": self.incremental_refresh,
@@ -564,6 +671,8 @@ class ServiceFakes:
             "populate_previews": self.previews,
             "_upload_worker": self.upload_worker,
             "claim_service": self.claim,
+            "read_profile_lifecycle": self.read_lifecycle,
+            "write_profile_lifecycle": self.write_lifecycle,
         }
         if not real_control:
             replacements["serve_control"] = self.control
@@ -575,6 +684,12 @@ class ServiceFakes:
         stack.enter_context(
             patch("immich_on_demand.service.pyfuse3.terminate", self.fuse_terminate)
         )
+        stack.enter_context(
+            patch(
+                "immich_on_demand.service.pyfuse3.invalidate_entry",
+                self.fuse_invalidate,
+            )
+        )
         return stack
 
 
@@ -584,6 +699,134 @@ async def run_fake_service(fakes: ServiceFakes, settings: Settings) -> None:
 
 
 class ServiceTest(unittest.TestCase):
+    def test_draining_upload_blocks_an_ambiguous_response_instead_of_retrying(self) -> None:
+        class Mutation:
+            async def upload(self, *_args: object, **_kwargs: object) -> UploadResult:
+                raise ImmichResponseError("ambiguous response")
+
+        class DrainingLibrary:
+            mutation_enabled = True
+
+            def upload_access(self):
+                return Mutation(), ServerSession(
+                    OWNER_ID, "3.0.3", frozenset({".jpg"}), True
+                )
+
+        async def scenario(root: Path) -> None:
+            with (
+                Catalog(root / "catalog.db") as catalog,
+                UploadQueue(root / "uploads") as queue,
+            ):
+                draft = queue.begin(
+                    "pending.jpg", "https://photos.example.test", OWNER_ID
+                )
+                queue.write(draft, 0, b"pending")
+                job = queue.seal(draft)
+                os.close(draft.descriptor)
+                await _process_upload(
+                    queue,
+                    catalog,
+                    trio.Lock(),
+                    DrainingLibrary(),  # type: ignore[arg-type]
+                    object(),  # type: ignore[arg-type]
+                    Settings("https://photos.example.test", root / "mount"),
+                    job,
+                    lambda _entry: trio.lowlevel.checkpoint(),
+                    retry_ambiguous=False,
+                )
+                blocked = queue.status(job.id)
+                assert blocked is not None
+                self.assertEqual(blocked.state, UploadState.BLOCKED)
+                self.assertEqual(
+                    blocked.error, UploadErrorCode.AMBIGUOUS_RESPONSE
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            trio.run(scenario, Path(directory))
+
+    def test_native_star_updates_immich_and_every_catalog_alias(self) -> None:
+        async def scenario(root: Path) -> None:
+            mount = root / "Immich"
+            album_path = mount / "Albums" / "Summer" / "photo.jpg"
+            all_path = mount / "All" / "photo.jpg"
+            item = CatalogFile(upload_entry().asset, 9, "photo.jpg", 2)
+
+            class StarCatalog:
+                def __init__(self) -> None:
+                    self.item = item
+
+                def lookup(self, parent: int, name: str):
+                    return {
+                        (ROOT_INODE, "Albums"): CatalogDirectory(2, 3, False),
+                        (2, "Summer"): CatalogDirectory(3, 2, False),
+                        (3, "photo.jpg"): self.item,
+                        (ROOT_INODE, "All"): CatalogDirectory(4, 2, True),
+                        (4, "photo.jpg"): self.item,
+                    }.get((parent, name))
+
+                def list_visible(self):
+                    return [self.item]
+
+                def aliases(self, _asset_id: str):
+                    return (
+                        PurePosixPath("Albums/Summer/photo.jpg"),
+                        PurePosixPath("All/photo.jpg"),
+                    )
+
+            catalog = StarCatalog()
+
+            class StarLibrary:
+                def __init__(self) -> None:
+                    self.calls = []
+                    self.fail = False
+
+                async def remote_favorite(self, entry, value):
+                    self.calls.append((entry.asset.id, value))
+                    if self.fail:
+                        raise RuntimeError("offline")
+                    catalog.item = CatalogFile(
+                        replace(entry.asset, is_favorite=value),
+                        entry.inode,
+                        entry.name,
+                        entry.nlink,
+                    )
+                    return catalog.item
+
+            class Stars:
+                def __init__(self) -> None:
+                    self.expected = None
+
+                def replace(self, expected):
+                    self.expected = expected
+                    return True
+
+            library = StarLibrary()
+            stars = Stars()
+            await _apply_star_changes(
+                stars,  # type: ignore[arg-type]
+                catalog,  # type: ignore[arg-type]
+                library,  # type: ignore[arg-type]
+                mount,
+                (StarChange(album_path, True),),
+            )
+
+            self.assertEqual(library.calls, [(ASSET_ID, True)])
+            self.assertEqual(stars.expected, {album_path, all_path})
+
+            library.fail = True
+            await _apply_star_changes(
+                stars,  # type: ignore[arg-type]
+                catalog,  # type: ignore[arg-type]
+                library,  # type: ignore[arg-type]
+                mount,
+                (StarChange(all_path, False),),
+            )
+            self.assertEqual(library.calls[-1], (ASSET_ID, False))
+            self.assertEqual(stars.expected, {album_path, all_path})
+
+        with tempfile.TemporaryDirectory() as directory:
+            trio.run(scenario, Path(directory))
+
     def test_selected_profile_owns_service_paths_and_diagnostic_name(self) -> None:
         async def scenario(root: Path) -> ServiceFakes:
             fakes = ServiceFakes(root, block_preview=False)
@@ -618,6 +861,7 @@ class ServiceTest(unittest.TestCase):
         self.assertIn("upload-parent-mode:700", fakes.events)
         self.assertIn("cache:selected-cache/originals", fakes.events)
         self.assertIn("control:selected-runtime/control.sock", fakes.events)
+        self.assertIn("stars", fakes.events)
         self.assertIn("fsname=immich-on-demand:home", fakes.fuse_options)
         self.assertLess(fakes.events.index("claim"), fakes.events.index("validate:read"))
         self.assertLess(fakes.events.index("close:read"), fakes.events.index("claim-close"))
@@ -701,20 +945,24 @@ class ServiceTest(unittest.TestCase):
         file = CatalogFile(asset, 42, "new.jpg", 2)
         directories = {
             (ROOT_INODE, "All"): CatalogDirectory(2, 2, True),
-            (ROOT_INODE, "Favorites"): CatalogDirectory(3, 2, False),
+            (ROOT_INODE, "Albums"): CatalogDirectory(3, 3, False),
+            (3, "Summer"): CatalogDirectory(4, 2, False),
         }
 
         class Namespace:
             def lookup(self, parent: int, name: str):
                 if (parent, name) in directories:
                     return directories[parent, name]
-                if parent in {2, 3} and name == "new.jpg":
+                if parent in {2, 4} and name == "new.jpg":
                     return file
                 return None
 
         mount = Path("/home/person/Immich")
         namespace = Namespace()
-        for path in (mount / "All" / "new.jpg", mount / "Favorites" / "new.jpg"):
+        for path in (
+            mount / "All" / "new.jpg",
+            mount / "Albums" / "Summer" / "new.jpg",
+        ):
             self.assertEqual(
                 _catalog_file_from_uri(path.as_uri(), mount, namespace),  # type: ignore[arg-type]
                 file,
@@ -1984,6 +2232,9 @@ class ServiceTest(unittest.TestCase):
                             "mutation_enabled": False,
                             "pending_uploads": 0,
                             "upload_quarantined": 0,
+                            "lifecycle": "enabled",
+                            "mounted": True,
+                            "upload_attention": 0,
                         },
                     )
                     self.assertNotIn("refresh", fakes.events)
@@ -2599,6 +2850,9 @@ class ServiceTest(unittest.TestCase):
                             "mutation_enabled": True,
                             "pending_uploads": 0,
                             "upload_quarantined": 0,
+                            "lifecycle": "enabled",
+                            "mounted": True,
+                            "upload_attention": 0,
                         },
                     )
                     assert fakes.upload_queue is not None
@@ -2610,7 +2864,7 @@ class ServiceTest(unittest.TestCase):
                             owner_id=PINNED_ID,
                             state=UploadState.PENDING,
                             size=1,
-                            error=None,
+                            error=UploadErrorCode.AMBIGUOUS_RESPONSE,
                             revision=2,
                             operation=UploadOperation.ORDINARY,
                         ),
@@ -2632,7 +2886,7 @@ class ServiceTest(unittest.TestCase):
                             owner_id=OWNER_ID,
                             state=UploadState.PENDING,
                             size=3,
-                            error=None,
+                            error=UploadErrorCode.AMBIGUOUS_RESPONSE,
                             revision=4,
                             operation=UploadOperation.ORDINARY,
                         ),
@@ -2814,7 +3068,245 @@ class ServiceTest(unittest.TestCase):
             self.assertIn("close:read", fakes.events)
             self.assertIn("close:mutation", fakes.events)
             self.assertNotIn("fuse-terminate", fakes.events)
-            self.assertEqual(fakes.clients[1].validations, [UPLOAD_PERMISSIONS])
+            self.assertEqual(fakes.clients[1].validations, [WRITE_PERMISSIONS])
+
+        with tempfile.TemporaryDirectory() as directory:
+            trio.run(scenario, Path(directory))
+
+    def test_disable_unmounts_then_drains_before_marking_profile_disabled(self) -> None:
+        async def scenario(root: Path) -> None:
+            fakes = ServiceFakes(root, block_preview=False)
+            settings = Settings(
+                "https://photos.example.test",
+                root / "mount",
+                refresh_seconds=3600,
+            )
+            finished = trio.Event()
+
+            async def run() -> None:
+                try:
+                    await run_fake_service(fakes, settings)
+                finally:
+                    finished.set()
+
+            with fakes.patches():
+                async with trio.open_nursery() as nursery:
+                    nursery.start_soon(run)
+                    await fakes.main_started.wait()
+                    assert fakes.upload_queue is not None
+                    fakes.upload_queue.jobs = [
+                        SimpleNamespace(
+                            id=ASSET_ID,
+                            requested_name="pending.jpg",
+                            server_origin=settings.server_origin,
+                            owner_id=OWNER_ID,
+                            state=UploadState.PENDING,
+                            size=1,
+                            error=UploadErrorCode.AMBIGUOUS_RESPONSE,
+                            revision=1,
+                            operation=UploadOperation.ORDINARY,
+                        )
+                    ]
+
+                    disable = fakes.handlers["disable"]
+                    self.assertEqual(
+                        await disable({}),  # type: ignore[operator]
+                        {"lifecycle": "draining"},
+                    )
+                    await fakes.terminated.wait()
+                    with trio.fail_after(1):
+                        while "fuse-close:True" not in fakes.events:
+                            await trio.lowlevel.checkpoint()
+                        while fakes.upload_queue.status(ASSET_ID).state is not UploadState.BLOCKED:
+                            await trio.lowlevel.checkpoint()
+                    status = fakes.handlers["status"]
+                    current = await status({})  # type: ignore[operator]
+                    self.assertEqual(current["lifecycle"], "draining")
+                    self.assertFalse(current["mounted"])
+                    self.assertFalse(current["mutation_enabled"])
+                    self.assertEqual(current["pending_uploads"], 1)
+                    self.assertEqual(current["upload_attention"], 1)
+                    self.assertEqual(
+                        fakes.events.index("filesystem-mutations-stopped")
+                        < fakes.events.index("fuse-terminate"),
+                        True,
+                    )
+
+                    cancel = fakes.handlers["cancel-upload"]
+                    await cancel(  # type: ignore[operator]
+                        {
+                            "id": ASSET_ID,
+                            "revision": 2,
+                            "confirm_name": "pending.jpg",
+                        }
+                    )
+                    with trio.fail_after(1):
+                        await finished.wait()
+
+            self.assertEqual(fakes.lifecycle, ProfileLifecycle.DISABLED)
+            self.assertEqual(
+                sum(event.startswith("control:") for event in fakes.events), 1
+            )
+            self.assertEqual(fakes.events.count("control-close"), 1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            trio.run(scenario, Path(directory))
+
+    def test_draining_restart_never_mounts_and_keeps_blocked_upload_controls(self) -> None:
+        async def scenario(root: Path) -> None:
+            fakes = ServiceFakes(root, block_preview=False)
+            fakes.lifecycle = ProfileLifecycle.DRAINING
+            fakes.initial_upload_jobs = [
+                SimpleNamespace(
+                    id=ASSET_ID,
+                    requested_name="blocked.jpg",
+                    server_origin="https://photos.example.test",
+                    owner_id=OWNER_ID,
+                    state=UploadState.PENDING,
+                    size=1,
+                    error=UploadErrorCode.AMBIGUOUS_RESPONSE,
+                    revision=3,
+                    operation=UploadOperation.ORDINARY,
+                )
+            ]
+            settings = Settings("https://photos.example.test", root / "mount")
+            finished = trio.Event()
+
+            async def run() -> None:
+                try:
+                    await run_fake_service(fakes, settings)
+                finally:
+                    finished.set()
+
+            with fakes.patches():
+                async with trio.open_nursery() as nursery:
+                    nursery.start_soon(run)
+                    with trio.fail_after(1):
+                        while "status" not in fakes.handlers:
+                            await trio.lowlevel.checkpoint()
+                        assert fakes.upload_queue is not None
+                        while fakes.upload_queue.status(ASSET_ID).state is not UploadState.BLOCKED:
+                            await trio.lowlevel.checkpoint()
+                    current = await fakes.handlers["status"]({})  # type: ignore[operator]
+                    self.assertEqual(current["lifecycle"], "draining")
+                    self.assertFalse(current["mounted"])
+                    self.assertEqual(current["upload_attention"], 1)
+                    self.assertNotIn("fuse-init", fakes.events)
+                    self.assertNotIn("refresh", fakes.events)
+                    self.assertNotIn("suppress", fakes.events)
+                    await fakes.handlers["cancel-upload"](  # type: ignore[operator]
+                        {
+                            "id": ASSET_ID,
+                            "revision": 4,
+                            "confirm_name": "blocked.jpg",
+                        }
+                    )
+                    with trio.fail_after(1):
+                        await finished.wait()
+
+            self.assertEqual(fakes.lifecycle, ProfileLifecycle.DISABLED)
+
+        with tempfile.TemporaryDirectory() as directory:
+            trio.run(scenario, Path(directory))
+
+    def test_disable_terminates_and_restarts_if_mutation_shutdown_fails(self) -> None:
+        async def scenario(root: Path) -> None:
+            fakes = ServiceFakes(
+                root,
+                block_preview=False,
+                stop_mutation_error=RuntimeError("draft shutdown failed"),
+            )
+            settings = Settings("https://photos.example.test", root / "mount")
+            finished = trio.Event()
+            errors: list[BaseException] = []
+
+            async def run() -> None:
+                try:
+                    await run_fake_service(fakes, settings)
+                except BaseException as error:
+                    errors.append(error)
+                finally:
+                    finished.set()
+
+            with fakes.patches():
+                async with trio.open_nursery() as nursery:
+                    nursery.start_soon(run)
+                    await fakes.main_started.wait()
+                    with self.assertRaisesRegex(RuntimeError, "draft shutdown failed"):
+                        await fakes.handlers["disable"]({})  # type: ignore[operator]
+                    with trio.fail_after(1):
+                        await fakes.terminated.wait()
+                        await finished.wait()
+
+            self.assertEqual(fakes.lifecycle, ProfileLifecycle.DRAINING)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("mutation shutdown failed", str(errors[0]))
+
+        with tempfile.TemporaryDirectory() as directory:
+            trio.run(scenario, Path(directory))
+
+    def test_draining_restart_exposes_invalid_mutation_credentials_as_attention(self) -> None:
+        async def scenario(root: Path) -> None:
+            fakes = ServiceFakes(
+                root,
+                block_preview=False,
+                mutation_validation_error=ImmichResponseError("invalid key"),
+            )
+            fakes.lifecycle = ProfileLifecycle.DRAINING
+            fakes.initial_upload_jobs = [
+                SimpleNamespace(
+                    id=ASSET_ID,
+                    requested_name="blocked.jpg",
+                    server_origin="https://photos.example.test",
+                    owner_id=OWNER_ID,
+                    state=UploadState.BLOCKED,
+                    size=1,
+                    error=UploadErrorCode.AMBIGUOUS_RESPONSE,
+                    revision=3,
+                    operation=UploadOperation.ORDINARY,
+                )
+            ]
+            settings = Settings("https://photos.example.test", root / "mount")
+            finished = trio.Event()
+
+            async def run() -> None:
+                try:
+                    await run_fake_service(fakes, settings)
+                finally:
+                    finished.set()
+
+            with fakes.patches():
+                async with trio.open_nursery() as nursery:
+                    nursery.start_soon(run)
+                    with trio.fail_after(1):
+                        while "status" not in fakes.handlers:
+                            await trio.lowlevel.checkpoint()
+                    current = await fakes.handlers["status"]({})  # type: ignore[operator]
+                    self.assertEqual(current["upload_attention"], 1)
+                    self.assertFalse(current["mutation_enabled"])
+                    await fakes.handlers["cancel-upload"](  # type: ignore[operator]
+                        {
+                            "id": ASSET_ID,
+                            "revision": 3,
+                            "confirm_name": "blocked.jpg",
+                        }
+                    )
+                    with trio.fail_after(1):
+                        await finished.wait()
+
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertLogs("immich_on_demand.service", level="WARNING"):
+                trio.run(scenario, Path(directory))
+
+    def test_disabled_service_exits_without_credentials_or_remote_work(self) -> None:
+        async def scenario(root: Path) -> None:
+            fakes = ServiceFakes(root)
+            fakes.lifecycle = ProfileLifecycle.DISABLED
+            settings = Settings("https://photos.example.test", root / "mount")
+            with fakes.patches():
+                await run_fake_service(fakes, settings)
+            self.assertEqual(fakes.events, ["claim", "claim-close"])
+            self.assertEqual(fakes.clients, [])
 
         with tempfile.TemporaryDirectory() as directory:
             trio.run(scenario, Path(directory))
@@ -3022,7 +3514,7 @@ class ServiceTest(unittest.TestCase):
             fakes = ServiceFakes(root)
             fakes.aliases = (
                 Path("All") / "new.jpg",
-                Path("Favorites") / "new.jpg",
+                Path("Albums") / "Summer" / "new.jpg",
             )
             settings = Settings("https://photos.example.test", root / "mount", refresh_seconds=3600)
             entry = CatalogAsset(
@@ -3079,14 +3571,14 @@ class ServiceTest(unittest.TestCase):
                         prepared,
                         [
                             (root / "mount" / "All" / "new.jpg", 4, 123, None),
-                            (root / "mount" / "Favorites" / "new.jpg", 4, 123, None),
+                            (root / "mount" / "Albums" / "Summer" / "new.jpg", 4, 123, None),
                             (root / "mount" / "All" / "new.jpg", 4, 123, None),
-                            (root / "mount" / "Favorites" / "new.jpg", 4, 123, None),
+                            (root / "mount" / "Albums" / "Summer" / "new.jpg", 4, 123, None),
                         ],
                     )
                     self.assertEqual(
                         invalidated,
-                        [(2, b"new.jpg"), (3, b"new.jpg")] * 2,
+                        [(2, b"new.jpg"), (4, b"new.jpg")] * 2,
                     )
                     self.assertEqual(fakes.events.count("refresh"), 1)
 
@@ -3167,6 +3659,10 @@ class ServiceTest(unittest.TestCase):
                         "immich_on_demand.service.claim_service",
                         return_value=nullcontext(settings),
                     ),
+                    patch(
+                        "immich_on_demand.service.read_profile_lifecycle",
+                        return_value=ProfileLifecycle.ENABLED,
+                    ),
                     self.assertRaisesRegex(ProfileError, "Profile mount path"),
                 ):
                     await run_service(profile)
@@ -3177,6 +3673,10 @@ class ServiceTest(unittest.TestCase):
                 patch(
                     "immich_on_demand.service.claim_service",
                     return_value=nullcontext(settings),
+                ),
+                patch(
+                    "immich_on_demand.service.read_profile_lifecycle",
+                    return_value=ProfileLifecycle.ENABLED,
                 ),
                 patch(
                     "immich_on_demand.service.os.getuid",
@@ -3219,6 +3719,10 @@ class ServiceTest(unittest.TestCase):
                 patch(
                     "immich_on_demand.service.claim_service",
                     return_value=nullcontext(settings),
+                ),
+                patch(
+                    "immich_on_demand.service.read_profile_lifecycle",
+                    return_value=ProfileLifecycle.ENABLED,
                 ),
                 patch("immich_on_demand.service.load_api_key", return_value="secret"),
                 self.assertRaisesRegex(ProfileError, "local state is unsafe") as caught,

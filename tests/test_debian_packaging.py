@@ -35,6 +35,7 @@ class DebianPackagingTests(unittest.TestCase):
             "python3-secretstorage",
             "python3-trio",
             "systemd",
+            "tinysparql",
         ):
             self.assertIn(dependency, control)
 
@@ -71,8 +72,11 @@ class DebianPackagingTests(unittest.TestCase):
             "packaging/immich-on-demand.service",
             "packaging/immich-on-demand@.service",
             "packaging/net.kalny.ImmichOnDemand.desktop",
+            "packaging/net.kalny.ImmichOnDemand-autostart.desktop",
             "packaging/immich-on-demand-nautilus.py",
             "packaging/icons/immich-on-demand.svg",
+            "packaging/icons/immich-on-demand-offline.svg",
+            "packaging/icons/immich-on-demand-attention.svg",
         ):
             self.assertIn(source, install)
 

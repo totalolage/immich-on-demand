@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import tempfile
 import unittest
 
@@ -54,6 +54,7 @@ class MutationClient:
         self.error = error
         self.trashes: list[str] = []
         self.restores: list[str] = []
+        self.favorites: list[tuple[str, bool]] = []
         self.on_restore = lambda: None
 
     async def trash(self, asset_id: str) -> None:
@@ -66,6 +67,11 @@ class MutationClient:
         self.restores.append(asset_id)
         if self.error is not None:
             raise self.error
+
+    async def favorite(self, asset_id: str, value: bool) -> None:
+        if self.error is not None:
+            raise self.error
+        self.favorites.append((asset_id, value))
 
 
 class Cache:
@@ -126,6 +132,14 @@ class LibraryTest(unittest.TestCase):
                 self.assertEqual(mutation.trashes, [ASSET_ID])
                 self.assertEqual(mutation.restores, [ASSET_ID])
 
+                mounted.stop_accepting_mutations()
+
+                self.assertFalse(mounted.accepting_mutations)
+                self.assertFalse(mounted.replacement_enabled)
+                self.assertEqual(mounted.upload_access(), (mutation, session()))
+                with self.assertRaisesRegex(LibraryError, "mutations are disabled"):
+                    await mounted.remote_favorite(entry, True)
+
         with tempfile.TemporaryDirectory() as directory:
             trio.run(scenario, Path(directory))
 
@@ -160,6 +174,34 @@ class LibraryTest(unittest.TestCase):
                 mounted = library(catalog, root)
 
                 self.assertEqual(mounted.list(), [])
+
+    def test_favorite_mutation_is_asset_scoped_and_idempotent(self) -> None:
+        async def scenario(root: Path) -> None:
+            with Catalog(root / "catalog.db") as catalog:
+                entry = catalog.add_uploaded(asset(), "photo.jpg")
+                mutation = MutationClient()
+                mounted = library(
+                    catalog,
+                    root,
+                    mutation=mutation,
+                    mutation_session=session(),
+                )
+
+                favorite = await mounted.remote_favorite(entry, True)
+                self.assertTrue(favorite.asset.is_favorite)
+                self.assertEqual(catalog.aliases(ASSET_ID), (PurePosixPath("All/photo.jpg"),))
+
+                self.assertEqual(await mounted.remote_favorite(favorite, True), favorite)
+
+                await mounted.remote_favorite(favorite, False)
+                self.assertEqual(
+                    mutation.favorites,
+                    [(ASSET_ID, True), (ASSET_ID, False)],
+                )
+                self.assertEqual(catalog.aliases(ASSET_ID), (PurePosixPath("All/photo.jpg"),))
+
+        with tempfile.TemporaryDirectory() as directory:
+            trio.run(scenario, Path(directory))
 
     def test_remote_trash_requires_every_guard_and_commits_after_success(self) -> None:
         async def scenario(root: Path) -> None:

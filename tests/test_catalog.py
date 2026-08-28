@@ -87,17 +87,17 @@ def person(person_id: str = PERSON_ID, name: str = "Alice") -> Person:
 
 
 class CatalogTest(unittest.TestCase):
-    def test_namespace_always_exposes_the_five_fixed_views(self) -> None:
+    def test_namespace_exposes_only_all_album_and_people_views(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             with Catalog(Path(directory) / "catalog.db") as catalog:
                 root = catalog.node(1)
-                self.assertEqual((root.inode, root.nlink), (1, 7))
+                self.assertEqual((root.inode, root.nlink), (1, 5))
                 self.assertFalse(root.mutation_root)
 
                 entries = catalog.children(1)
                 self.assertEqual(
                     [entry.name for entry in entries],
-                    ["Albums", "All", "Favorites", "People", "by Date"],
+                    ["Albums", "All", "People"],
                 )
                 for entry in entries:
                     self.assertEqual(entry.node, catalog.lookup(1, entry.name))
@@ -107,17 +107,14 @@ class CatalogTest(unittest.TestCase):
                     )
 
                 all_directory = catalog.lookup(1, "All")
-                by_date = catalog.lookup(1, "by Date")
                 assert all_directory is not None
-                assert by_date is not None
                 self.assertEqual(catalog.lookup(1, "."), root)
                 self.assertEqual(catalog.lookup(1, ".."), root)
                 self.assertEqual(
                     catalog.lookup(all_directory.inode, ".."), root
                 )
-                self.assertEqual(
-                    catalog.lookup(by_date.inode, "."), by_date
-                )
+                self.assertIsNone(catalog.lookup(1, "by Date"))
+                self.assertIsNone(catalog.lookup(1, "Favorites"))
 
     def test_replace_album_people_materializes_populated_and_empty_collections(
         self,
@@ -721,37 +718,13 @@ class CatalogTest(unittest.TestCase):
                 catalog.finish_refresh(high_water_ms=1, page_count=1)
 
                 all_directory = catalog.lookup(1, "All")
-                date_directory = catalog.lookup(1, "by Date")
-                favorites = catalog.lookup(1, "Favorites")
                 assert all_directory is not None
-                assert date_directory is not None
-                assert favorites is not None
-                year = catalog.lookup(date_directory.inode, "2026")
-                assert year is not None
-                month = catalog.lookup(year.inode, "08")
-                assert month is not None
-                day = catalog.lookup(month.inode, "25")
-                assert day is not None
-
-                aliases = (
-                    catalog.lookup(all_directory.inode, "photo.jpg"),
-                    catalog.lookup(day.inode, "photo.jpg"),
-                    catalog.lookup(favorites.inode, "photo.jpg"),
-                )
-                self.assertTrue(all(alias is not None for alias in aliases))
-                self.assertEqual({alias.inode for alias in aliases}, {aliases[0].inode})
-                self.assertEqual({alias.nlink for alias in aliases}, {3})
+                alias = catalog.lookup(all_directory.inode, "photo.jpg")
+                assert alias is not None
+                self.assertEqual(alias.nlink, 1)
                 self.assertEqual(
                     catalog.aliases(ASSET_ID),
-                    (
-                        PurePosixPath("All/photo.jpg"),
-                        PurePosixPath("Favorites/photo.jpg"),
-                        PurePosixPath("by Date/2026/08/25/photo.jpg"),
-                    ),
-                )
-                self.assertEqual(
-                    [entry.name for entry in catalog.children(day.inode)],
-                    ["photo.jpg"],
+                    (PurePosixPath("All/photo.jpg"),),
                 )
 
     def test_alias_walk_is_bounded_by_the_namespace_depth(self) -> None:
@@ -783,10 +756,7 @@ class CatalogTest(unittest.TestCase):
 
                 self.assertEqual(
                     aliases,
-                    (
-                        PurePosixPath("All/photo.jpg"),
-                        PurePosixPath("by Date/2026/08/25/photo.jpg"),
-                    ),
+                    (PurePosixPath("All/photo.jpg"),),
                 )
 
     def test_namespace_hides_every_nonvisible_asset_from_every_view(self) -> None:
@@ -822,31 +792,58 @@ class CatalogTest(unittest.TestCase):
                     assert entry is not None
                     self.assertIsNone(catalog.node(entry.inode))
 
-    def test_namespace_date_directory_identity_survives_empty_and_return(self) -> None:
+    def test_namespace_version_one_migrates_without_asset_or_trust_loss(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            with Catalog(Path(directory) / "catalog.db") as catalog:
+            database = Path(directory) / "catalog.db"
+            profile = trusted_profile()
+            with Catalog(database) as catalog:
                 catalog.begin_refresh()
-                catalog.stage([viewed_asset()])
-                catalog.finish_refresh(high_water_ms=1, page_count=1)
-                by_date = catalog.lookup(1, "by Date")
-                assert by_date is not None
-                year = catalog.lookup(by_date.inode, "2026")
-                assert year is not None
-                month = catalog.lookup(year.inode, "08")
-                assert month is not None
-                original = catalog.lookup(month.inode, "25")
+                catalog.stage([viewed_asset(is_favorite=True)])
+                catalog.finish_refresh(
+                    high_water_ms=1,
+                    page_count=1,
+                    trusted_profile=profile,
+                )
+                catalog.pin(ASSET_ID)
+                original = catalog.by_id(ASSET_ID)
                 assert original is not None
+                next_inode = catalog._connection.execute(
+                    "SELECT value FROM metadata WHERE key = 'next_inode'"
+                ).fetchone()[0]
+                catalog._connection.executemany(
+                    "INSERT INTO namespace_directories VALUES (?, ?, ?, ?, 1, 0)",
+                    (
+                        ("view:date", next_inode, ROOT_INODE, "by Date"),
+                        ("date:2026", next_inode + 1, next_inode, "2026"),
+                        ("date:2026-08", next_inode + 2, next_inode + 1, "08"),
+                        ("date:2026-08-25", next_inode + 3, next_inode + 2, "25"),
+                    ),
+                )
+                catalog._connection.execute(
+                    "INSERT INTO namespace_links VALUES (?, ?)",
+                    (next_inode + 3, ASSET_ID),
+                )
+                catalog._connection.execute(
+                    "UPDATE metadata SET value = 1 WHERE key = 'namespace_format'"
+                )
+                catalog._connection.commit()
 
-                catalog.begin_refresh()
-                catalog.stage([viewed_asset(local_date=None)])
-                catalog.finish_incremental(high_water_ms=2)
-                self.assertIsNone(catalog.lookup(month.inode, "25"))
-
-                catalog.begin_refresh()
-                catalog.stage([viewed_asset()])
-                catalog.finish_incremental(high_water_ms=3)
-                returned = catalog.lookup(month.inode, "25")
-                self.assertEqual(returned and returned.inode, original.inode)
+            with Catalog(database) as catalog:
+                migrated = catalog.by_id(ASSET_ID)
+                self.assertEqual(migrated, original)
+                self.assertEqual(catalog.pinned_ids(), frozenset({ASSET_ID}))
+                self.assertEqual(catalog.trusted_profile(), profile)
+                self.assertIsNone(catalog.lookup(ROOT_INODE, "by Date"))
+                self.assertEqual(
+                    catalog.aliases(ASSET_ID),
+                    (PurePosixPath("All/photo.jpg"),),
+                )
+                self.assertEqual(
+                    catalog._connection.execute(
+                        "SELECT value FROM metadata WHERE key = 'namespace_format'"
+                    ).fetchone()[0],
+                    3,
+                )
 
     def test_incremental_upload_trash_and_restore_reproject_atomically(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -862,17 +859,13 @@ class CatalogTest(unittest.TestCase):
                 catalog.finish_incremental(high_water_ms=2)
                 self.assertEqual(
                     catalog.aliases(ASSET_ID),
-                    (
-                        PurePosixPath("All/photo.jpg"),
-                        PurePosixPath("Favorites/photo.jpg"),
-                        PurePosixPath("by Date/2026/08/26/photo.jpg"),
-                    ),
+                    (PurePosixPath("All/photo.jpg"),),
                 )
 
                 catalog.mark_trashed(ASSET_ID)
                 self.assertEqual(catalog.aliases(ASSET_ID), ())
                 catalog.mark_restored(ASSET_ID)
-                self.assertEqual(len(catalog.aliases(ASSET_ID)), 3)
+                self.assertEqual(len(catalog.aliases(ASSET_ID)), 1)
 
                 uploaded = catalog.add_uploaded(
                     viewed_asset(OTHER_ID, "upload.jpg", local_date="2026-08-27"),
@@ -880,10 +873,27 @@ class CatalogTest(unittest.TestCase):
                 )
                 self.assertEqual(
                     catalog.aliases(uploaded.asset.id),
-                    (
-                        PurePosixPath("All/upload.jpg"),
-                        PurePosixPath("by Date/2026/08/27/upload.jpg"),
-                    ),
+                    (PurePosixPath("All/upload.jpg"),),
+                )
+
+    def test_favorite_state_changes_without_changing_namespace_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with Catalog(Path(directory) / "catalog.db") as catalog:
+                original = catalog.add_uploaded(viewed_asset(), "photo.jpg")
+
+                favorite = catalog.set_favorite(ASSET_ID, True)
+                self.assertEqual((favorite.inode, favorite.name), (original.inode, original.name))
+                self.assertTrue(favorite.asset.is_favorite)
+                self.assertEqual(
+                    catalog.aliases(ASSET_ID),
+                    (PurePosixPath("All/photo.jpg"),),
+                )
+
+                restored = catalog.set_favorite(ASSET_ID, False)
+                self.assertFalse(restored.asset.is_favorite)
+                self.assertEqual(
+                    catalog.aliases(ASSET_ID),
+                    (PurePosixPath("All/photo.jpg"),),
                 )
 
     def test_namespace_and_asset_refresh_roll_back_together(self) -> None:
@@ -918,10 +928,7 @@ class CatalogTest(unittest.TestCase):
                 self.assertEqual(catalog.refresh_state(), (1, 1))
                 self.assertEqual(
                     catalog.aliases(ASSET_ID),
-                    (
-                        PurePosixPath("All/photo.jpg"),
-                        PurePosixPath("by Date/2026/08/25/photo.jpg"),
-                    ),
+                    (PurePosixPath("All/photo.jpg"),),
                 )
                 self.assertIsNone(catalog.by_id(OTHER_ID))
 
@@ -1882,7 +1889,7 @@ class CatalogTest(unittest.TestCase):
                     [ASSET_ID],
                 )
                 aliases = catalog.aliases(ASSET_ID)
-                self.assertGreater(len(aliases), 1)
+                self.assertEqual(aliases, (PurePosixPath("All/photo.jpg"),))
                 for path in aliases:
                     parent_inode = ROOT_INODE
                     node = None
@@ -2209,11 +2216,7 @@ class CatalogTest(unittest.TestCase):
 
                 self.assertEqual(
                     catalog.aliases(ASSET_ID),
-                    (
-                        PurePosixPath(f"All/{retired.name}"),
-                        PurePosixPath(f"Favorites/{retired.name}"),
-                        PurePosixPath(f"by Date/2026/08/25/{retired.name}"),
-                    ),
+                    (PurePosixPath(f"All/{retired.name}"),),
                 )
                 self.assertEqual(
                     catalog.aliases(OTHER_ID),

@@ -13,11 +13,15 @@ from immich_on_demand.profiles import (
     Profile,
     ProfileBusyError,
     ProfileError,
+    ProfileLifecycle,
     claim_service,
     manage_profile,
     profiles,
+    purge_profile,
+    read_profile_lifecycle,
     retire_profile,
     select_profile,
+    write_profile_lifecycle,
 )
 
 
@@ -143,6 +147,26 @@ class ProfileTest(unittest.TestCase):
             for profile_id in invalid:
                 with self.subTest(invalid=profile_id), self.assertRaises(ProfileError):
                     select_profile(profile_id)  # type: ignore[arg-type]
+
+    def test_profile_lifecycle_is_private_durable_and_strict(self) -> None:
+        with patch.dict(os.environ, self.environment, clear=True):
+            profile = select_profile("home")
+            self.assertEqual(read_profile_lifecycle(profile), ProfileLifecycle.ENABLED)
+
+            for lifecycle in (
+                ProfileLifecycle.DRAINING,
+                ProfileLifecycle.DISABLED,
+                ProfileLifecycle.ENABLED,
+            ):
+                write_profile_lifecycle(profile, lifecycle)
+                self.assertEqual(read_profile_lifecycle(profile), lifecycle)
+                path = profile.state / "lifecycle"
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(path.stat().st_nlink, 1)
+
+            (profile.state / "lifecycle").write_text("unknown\n", encoding="utf-8")
+            with self.assertRaisesRegex(ProfileError, "invalid Profile lifecycle"):
+                read_profile_lifecycle(profile)
 
     def test_select_profile_rejects_a_control_socket_that_cannot_be_bound(self) -> None:
         suffix = "/immich-on-demand/profiles/a/control.sock"
@@ -315,6 +339,235 @@ class ProfileTest(unittest.TestCase):
             for root in (profile.state, profile.data, profile.cache):
                 self.assertEqual((root / "preserved").read_bytes(), root.name.encode())
             self.assertEqual(profiles(), ())
+
+    def test_purge_profile_removes_only_selected_application_owned_state(self) -> None:
+        with patch.dict(os.environ, self.environment, clear=True):
+            profile = select_profile("home")
+            mount = Path(self.temporary.name) / "mount"
+            mount.mkdir()
+            self._write_config(profile, mount)
+            write_profile_lifecycle(profile, ProfileLifecycle.DISABLED)
+            profile.data.mkdir(mode=0o700, parents=True)
+            profile.data.parent.chmod(0o700)
+            profile.data.parent.parent.chmod(0o700)
+            (profile.data / "uploads").mkdir(mode=0o700)
+            originals = profile.cache / "originals"
+            originals.mkdir(mode=0o700, parents=True)
+            profile.cache.chmod(0o700)
+            profile.cache.parent.chmod(0o700)
+            profile.cache.parent.parent.chmod(0o700)
+            cached = originals / "00000000-0000-4000-8000-000000000001"
+            cached.write_bytes(b"cached")
+            cached.chmod(0o600)
+            catalog = profile.state / "catalog.db"
+            catalog.write_bytes(b"catalog")
+            catalog.chmod(0o600)
+            events: list[tuple[str, object]] = []
+
+            with (
+                patch("immich_on_demand.profiles.os.path.ismount", return_value=False),
+                patch(
+                    "immich_on_demand.settings.delete_profile_api_keys",
+                    side_effect=lambda profile_id: events.append(("keys", profile_id)),
+                    create=True,
+                ),
+                patch(
+                    "immich_on_demand.thumbnails.remove_thumbnail_records",
+                    side_effect=lambda path: events.append(("thumbnails", path)) or 2,
+                    create=True,
+                ),
+            ):
+                purge_profile(profile)
+
+            self.assertEqual(events, [("thumbnails", mount), ("keys", "home")])
+            self.assertTrue(mount.is_dir())
+            for root in (
+                profile.config,
+                profile.state,
+                profile.data,
+                profile.cache,
+                profile.runtime,
+            ):
+                self.assertFalse(root.exists())
+            self.assertEqual(profiles(), ())
+            with patch(
+                "immich_on_demand.settings.has_profile_api_keys",
+                return_value=False,
+            ):
+                with manage_profile(profile, mount):
+                    pass
+
+    def test_purge_profile_refuses_any_upload_or_quarantine_without_deleting(self) -> None:
+        with patch.dict(os.environ, self.environment, clear=True):
+            profile = select_profile("home")
+            mount = Path(self.temporary.name) / "mount"
+            mount.mkdir()
+            self._write_config(profile, mount)
+            write_profile_lifecycle(profile, ProfileLifecycle.DISABLED)
+            uploads = profile.data / "uploads"
+            uploads.mkdir(mode=0o700, parents=True)
+            profile.data.chmod(0o700)
+            profile.data.parent.chmod(0o700)
+            profile.data.parent.parent.chmod(0o700)
+            foreign = uploads / "unrecognized-local-bytes"
+            foreign.write_bytes(b"keep")
+            foreign.chmod(0o600)
+
+            with (
+                patch("immich_on_demand.profiles.os.path.ismount", return_value=False),
+                patch(
+                    "immich_on_demand.settings.delete_profile_api_keys",
+                    create=True,
+                ) as keys,
+                patch(
+                    "immich_on_demand.thumbnails.remove_thumbnail_records",
+                    create=True,
+                ) as thumbnails,
+                self.assertRaisesRegex(ProfileError, "Upload queue is not empty"),
+            ):
+                purge_profile(profile)
+
+            self.assertEqual(foreign.read_bytes(), b"keep")
+            self.assertTrue((profile.config / "config.json").exists())
+            keys.assert_not_called()
+            thumbnails.assert_not_called()
+
+    def test_purge_profile_refuses_nested_mounts_and_noncanonical_cache_names(self) -> None:
+        with patch.dict(os.environ, self.environment, clear=True):
+            profile = select_profile("home")
+            mount = Path(self.temporary.name) / "mount"
+            mount.mkdir()
+            self._write_config(profile, mount)
+            write_profile_lifecycle(profile, ProfileLifecycle.DISABLED)
+            uploads = profile.data / "uploads"
+            uploads.mkdir(mode=0o700, parents=True)
+            profile.data.chmod(0o700)
+            profile.data.parent.chmod(0o700)
+            profile.data.parent.parent.chmod(0o700)
+
+            with (
+                patch("immich_on_demand.profiles.os.path.ismount", return_value=False),
+                patch(
+                    "immich_on_demand.profiles._mounted_paths",
+                    return_value=frozenset({uploads / "nested"}),
+                ),
+                self.assertRaisesRegex(ProfileError, "contains a mounted path"),
+            ):
+                purge_profile(profile)
+
+            uploads.rmdir()
+            profile.data.rmdir()
+            originals = profile.cache / "originals"
+            originals.mkdir(mode=0o700, parents=True)
+            profile.cache.chmod(0o700)
+            profile.cache.parent.chmod(0o700)
+            profile.cache.parent.parent.chmod(0o700)
+            foreign = originals / "00000000-0000-4000-8000-00000000000A"
+            foreign.write_bytes(b"keep")
+            foreign.chmod(0o600)
+            with (
+                patch("immich_on_demand.profiles.os.path.ismount", return_value=False),
+                patch(
+                    "immich_on_demand.profiles._mounted_paths",
+                    return_value=frozenset(),
+                ),
+                self.assertRaisesRegex(ProfileError, "unknown cached data"),
+            ):
+                purge_profile(profile)
+            self.assertEqual(foreign.read_bytes(), b"keep")
+
+    def test_purge_profile_retries_after_state_was_removed(self) -> None:
+        with patch.dict(os.environ, self.environment, clear=True):
+            profile = select_profile("home")
+            mount = Path(self.temporary.name) / "mount"
+            mount.mkdir()
+            self._write_config(profile, mount)
+            write_profile_lifecycle(profile, ProfileLifecycle.DISABLED)
+            original_remove = profiles_module._remove_open_root
+
+            def interrupt(path: Path, descriptor: int) -> None:
+                if path == profile.runtime:
+                    raise ProfileError("interrupted removal")
+                original_remove(path, descriptor)
+
+            with (
+                patch("immich_on_demand.profiles.os.path.ismount", return_value=False),
+                patch(
+                    "immich_on_demand.profiles._mounted_paths",
+                    return_value=frozenset(),
+                ),
+                patch("immich_on_demand.settings.delete_profile_api_keys", create=True),
+                patch(
+                    "immich_on_demand.thumbnails.remove_thumbnail_records",
+                    create=True,
+                ),
+                patch(
+                    "immich_on_demand.profiles._remove_open_root",
+                    side_effect=interrupt,
+                ),
+                self.assertRaisesRegex(ProfileError, "interrupted removal"),
+            ):
+                purge_profile(profile)
+
+            self.assertFalse(profile.state.exists())
+            self.assertTrue((profile.config / "config.json").exists())
+            self.assertEqual(
+                read_profile_lifecycle(profile), ProfileLifecycle.DISABLED
+            )
+            with (
+                patch(
+                    "immich_on_demand.settings.has_profile_api_keys",
+                    return_value=False,
+                ),
+                self.assertRaisesRegex(ProfileError, "removal is in progress"),
+            ):
+                with manage_profile(profile, mount):
+                    self.fail("partial removal reached a generic settings writer")
+            with (
+                patch("immich_on_demand.profiles.os.path.ismount", return_value=False),
+                patch(
+                    "immich_on_demand.profiles._mounted_paths",
+                    return_value=frozenset(),
+                ),
+                patch("immich_on_demand.settings.delete_profile_api_keys", create=True),
+                patch(
+                    "immich_on_demand.thumbnails.remove_thumbnail_records",
+                    create=True,
+                ),
+            ):
+                purge_profile(profile)
+            self.assertFalse(profile.config.exists())
+
+    def test_purge_profile_refuses_an_overlapping_profile_before_cleanup(self) -> None:
+        with patch.dict(os.environ, self.environment, clear=True):
+            profile = select_profile("home")
+            other = select_profile("work")
+            mount = Path(self.temporary.name) / "mount"
+            nested = mount / "nested"
+            nested.mkdir(parents=True)
+            self._write_config(profile, mount)
+            self._write_config(other, nested)
+            write_profile_lifecycle(profile, ProfileLifecycle.DISABLED)
+            with (
+                patch("immich_on_demand.profiles.os.path.ismount", return_value=False),
+                patch(
+                    "immich_on_demand.profiles._mounted_paths",
+                    return_value=frozenset(),
+                ),
+                patch(
+                    "immich_on_demand.settings.delete_profile_api_keys",
+                    create=True,
+                ) as keys,
+                patch(
+                    "immich_on_demand.thumbnails.remove_thumbnail_records",
+                    create=True,
+                ) as thumbnails,
+                self.assertRaisesRegex(ProfileError, "overlaps Profile work"),
+            ):
+                purge_profile(profile)
+            self.assertTrue((profile.config / "config.json").exists())
+            keys.assert_not_called()
+            thumbnails.assert_not_called()
 
     def test_retire_profile_rejects_a_replaced_config_directory(self) -> None:
         from immich_on_demand.settings import load

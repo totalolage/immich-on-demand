@@ -97,7 +97,6 @@ class NautilusExtension(
             tuple[str, str], tuple[float, dict[str, bool]]
         ] = OrderedDict()
         self._busy_refreshes: set[tuple[str, str]] = set()
-
     def _profile(self, candidate) -> Profile | None:
         for profile, mount in self._mounts:
             if candidate.equal(mount) or candidate.has_prefix(mount):

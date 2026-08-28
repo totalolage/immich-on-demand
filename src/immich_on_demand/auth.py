@@ -5,7 +5,7 @@ from .immich import (
     MUTATION_PERMISSIONS,
     READ_PERMISSIONS,
     ServerSession,
-    UPLOAD_PERMISSIONS,
+    WRITE_PERMISSIONS,
 )
 from .settings import Settings
 
@@ -14,7 +14,7 @@ def api_key_permissions(settings: Settings, purpose: str) -> frozenset[str]:
     if purpose == "read-only":
         return READ_PERMISSIONS
     if purpose == "mutation":
-        return MUTATION_PERMISSIONS if settings.remote_delete else UPLOAD_PERMISSIONS
+        return MUTATION_PERMISSIONS if settings.remote_delete else WRITE_PERMISSIONS
     raise ValueError("API key purpose must be read-only or mutation")
 
 

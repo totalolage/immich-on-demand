@@ -8,6 +8,7 @@ import tempfile
 import types
 import unittest
 from unittest import mock
+from urllib.parse import unquote, urlsplit
 
 
 class _File:
@@ -17,6 +18,10 @@ class _File:
     @classmethod
     def new_for_path(cls, path: str):
         return cls(path)
+
+    @classmethod
+    def new_for_uri(cls, uri: str):
+        return cls(unquote(urlsplit(uri).path))
 
     def equal(self, other) -> bool:
         return self.path == other.path
@@ -46,7 +51,6 @@ class _FileInfo:
 
     def invalidate_extension_info(self) -> None:
         self.invalidations += 1
-
 
 class _MenuItem:
     def __init__(self, **properties) -> None:
@@ -162,8 +166,12 @@ def _load_extension_module():
         SubprocessFlags=types.SimpleNamespace(NONE=0),
     )
     repository.GObject = types.SimpleNamespace(GObject=_GObjectBase)
-    repository.GLib = _GLib
+    repository.GLib = types.SimpleNamespace(
+        idle_add=_GLib.idle_add,
+        timeout_add=_GLib.timeout_add,
+    )
     repository.Nautilus = types.SimpleNamespace(
+        FileInfo=_FileInfo,
         InfoProvider=_InfoProvider,
         MenuItem=_MenuItem,
         MenuProvider=_MenuProvider,
@@ -355,7 +363,10 @@ class NautilusExtensionTests(unittest.TestCase):
 
             self.assertEqual(
                 files[0].emblems,
-                ["immich-on-demand-cached", "immich-on-demand-pinned"],
+                [
+                    "immich-on-demand-cached",
+                    "immich-on-demand-pinned",
+                ],
             )
             self.assertEqual(
                 files[1].emblems,
@@ -872,7 +883,8 @@ class NautilusExtensionTests(unittest.TestCase):
             items = extension.get_file_items([asset])
 
             self.assertEqual(
-                [item.properties["label"] for item in items], ["Unpin"]
+                [item.properties["label"] for item in items],
+                ["Unpin"],
             )
             items[0].activate()
             self.assertIn(("home", asset.get_uri()), extension._cache)

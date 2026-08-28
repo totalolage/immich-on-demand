@@ -60,6 +60,20 @@ class _Application:
 
     def __init__(self, **properties) -> None:
         self.properties = properties
+        self.held = False
+        self.actions: list[object] = []
+
+    def do_startup(self) -> None:
+        pass
+
+    def hold(self) -> None:
+        self.held = True
+
+    def add_action(self, action) -> None:
+        self.actions.append(action)
+
+    def quit(self) -> None:
+        self.properties["quit"] = True
 
     def activate(self) -> None:
         self.do_activate()
@@ -77,12 +91,25 @@ class _ApplicationWindow:
         self.properties = properties
         self.content = None
         self.present_count = 0
+        self.closed = False
+        self.hide_on_close = False
+        self.callbacks = {}
 
     def set_content(self, content) -> None:
         self.content = content
 
     def present(self) -> None:
         self.present_count += 1
+
+    def close(self) -> None:
+        callback = self.callbacks.get("close-request")
+        self.closed = callback is None or not callback(self)
+
+    def connect(self, signal: str, callback) -> None:
+        self.callbacks[signal] = callback
+
+    def set_hide_on_close(self, value: bool) -> None:
+        self.hide_on_close = value
 
 
 class _Container:
@@ -92,6 +119,9 @@ class _Container:
 
     def append(self, child) -> None:
         self.children.append(child)
+
+    def set_child(self, child) -> None:
+        self.children = [child]
 
 
 class _Grid(_Container):
@@ -117,6 +147,9 @@ class _Entry:
 
     def set_sensitive(self, sensitive: bool) -> None:
         self.sensitive = sensitive
+
+    def set_editable(self, editable: bool) -> None:
+        self.properties["editable"] = editable
 
 
 class _CheckButton:
@@ -146,12 +179,28 @@ class _Label:
     def set_text(self, text: str) -> None:
         self._text = text
 
+    def set_mnemonic_widget(self, widget) -> None:
+        self.properties["mnemonic_widget"] = widget
+
+    def set_ellipsize(self, value) -> None:
+        self.properties["ellipsize"] = value
+
+    def set_max_width_chars(self, value: int) -> None:
+        self.properties["max_width_chars"] = value
+
+    def set_tooltip_text(self, value: str) -> None:
+        self.properties["tooltip"] = value
+
+    def set_wrap(self, value: bool) -> None:
+        self.properties["wrap"] = value
+
 
 class _Button:
     def __init__(self, **properties) -> None:
         self.properties = properties
         self._callback = None
         self.sensitive = True
+        self.focus_count = 0
 
     def connect(self, signal: str, callback) -> None:
         if signal != "clicked":
@@ -165,6 +214,30 @@ class _Button:
 
     def set_sensitive(self, sensitive: bool) -> None:
         self.sensitive = sensitive
+
+    def grab_focus(self) -> None:
+        self.focus_count += 1
+
+
+class _SimpleAction:
+    def __init__(self, name: str, parameter_type=None) -> None:
+        self.name = name
+        self.parameter_type = parameter_type
+        self.callback = None
+
+    @classmethod
+    def new(cls, name: str, parameter_type=None):
+        return cls(name, parameter_type)
+
+    def connect(self, signal: str, callback) -> None:
+        if signal != "activate":
+            raise AssertionError(signal)
+        self.callback = callback
+
+
+class _CssProvider:
+    def load_from_string(self, value: str) -> None:
+        self.value = value
 
 
 class _StringList(list[str]):
@@ -202,6 +275,23 @@ class _CommandLine:
         return self._arguments
 
 
+class _FileDialog:
+    last = None
+
+    def __init__(self, **properties) -> None:
+        self.properties = properties
+        self.callback = None
+        self.parent = None
+        _FileDialog.last = self
+
+    def select_folder(self, parent, _cancellable, callback) -> None:
+        self.parent = parent
+        self.callback = callback
+
+    def select_folder_finish(self, result):
+        return result
+
+
 def _load_desktop_app():
     idle = _IdleQueue()
     _Application.run_calls.clear()
@@ -214,19 +304,39 @@ def _load_desktop_app():
         HeaderBar=_Container,
     )
     repository.Gio = types.SimpleNamespace(
-        ApplicationFlags=types.SimpleNamespace(HANDLES_COMMAND_LINE=1)
+        ApplicationFlags=types.SimpleNamespace(HANDLES_COMMAND_LINE=1),
+        SimpleAction=_SimpleAction,
     )
-    repository.GLib = types.SimpleNamespace(idle_add=idle.idle_add)
+    repository.GLib = types.SimpleNamespace(
+        idle_add=idle.idle_add,
+        timeout_add_seconds=lambda _seconds, _callback: 9,
+        source_remove=lambda _source: None,
+        VariantType=types.SimpleNamespace(new=lambda value: value),
+    )
+    repository.Gdk = types.SimpleNamespace(
+        Display=types.SimpleNamespace(get_default=lambda: object())
+    )
     repository.Gtk = types.SimpleNamespace(
         Box=_Container,
         Button=_Button,
         CheckButton=_CheckButton,
         DropDown=_DropDown,
         Entry=_Entry,
+        FileDialog=_FileDialog,
         Grid=_Grid,
+        ScrolledWindow=_Container,
         Label=_Label,
         Orientation=types.SimpleNamespace(HORIZONTAL=1, VERTICAL=2),
         StringList=_StringList,
+        CssProvider=_CssProvider,
+        StyleContext=types.SimpleNamespace(
+            add_provider_for_display=lambda *_arguments: None
+        ),
+        STYLE_PROVIDER_PRIORITY_APPLICATION=600,
+        PolicyType=types.SimpleNamespace(NEVER=0),
+    )
+    repository.Pango = types.SimpleNamespace(
+        EllipsizeMode=types.SimpleNamespace(END=3)
     )
     gi.repository = repository
     sys.modules.pop("immich_on_demand.desktop_app", None)
@@ -282,6 +392,288 @@ class DesktopApplicationTests(unittest.TestCase):
         run_action.assert_not_called()
         save.assert_not_called()
         store_api_key.assert_not_called()
+        application.do_shutdown()
+
+    def test_startup_holds_one_hidden_controller_and_installs_actions(self) -> None:
+        module, idle = _load_desktop_app()
+        with mock.patch.object(module, "profiles", return_value=()):
+            application = module.DesktopApplication()
+            application.do_startup()
+            idle.run_next()
+
+        self.assertTrue(application.held)
+        self.assertEqual(
+            [action.name for action in application.actions],
+            ["open", "add", "quit", "open-uploads"],
+        )
+        self.assertIsNone(application._controller_window)
+        self.assertEqual(application._controller_poll, 9)
+        application.do_shutdown()
+
+    def test_controller_renders_path_url_state_and_actions_for_each_profile(self) -> None:
+        module, idle = _load_desktop_app()
+        home = _profile("home")
+        view = module.ProfileView(
+            home,
+            Path("/mnt/home"),
+            "https://home.example.test",
+            module.ProfileState.MOUNTED,
+        )
+        with (
+            mock.patch.object(module, "profiles", return_value=(home,)),
+            mock.patch.object(module, "inspect_profile", return_value=view),
+        ):
+            application = module.DesktopApplication()
+            application.do_activate()
+            application._refresh_controller()
+            idle.run_next()
+
+        self.assertEqual(application._controller_window.present_count, 1)
+        self.assertTrue(application._controller_window.hide_on_close)
+        def descendants(widget):
+            yield widget
+            for child in getattr(widget, "children", ()):
+                yield from descendants(child)
+
+        labels = [
+            child
+            for row in application._controller_rows
+            for child in descendants(row)
+            if isinstance(child, _Label)
+        ]
+        self.assertEqual(
+            [label.get_text() for label in labels],
+            ["/mnt/home", "https://home.example.test", "Mounted"],
+        )
+        buttons = [
+            child
+            for row in application._controller_rows
+            for child in descendants(row)
+            if isinstance(child, _Button)
+        ]
+        self.assertEqual(
+            [button.properties["label"] for button in buttons],
+            ["Disable", "Settings"],
+        )
+        self.assertEqual(application._controller_add.focus_count, 1)
+        original_row = application._controller_rows[0]
+        with (
+            mock.patch.object(module, "profiles", return_value=(home,)),
+            mock.patch.object(module, "inspect_profile", return_value=view),
+        ):
+            application._refresh_controller()
+            idle.run_next()
+        self.assertIs(application._controller_rows[0], original_row)
+
+        failed = module.ProfileView(
+            home,
+            Path("/mnt/home"),
+            "https://home.example.test",
+            module.ProfileState.FAILED,
+        )
+        application._render_controller((failed,))
+        buttons = [
+            child
+            for row in application._controller_rows
+            for child in descendants(row)
+            if isinstance(child, _Button)
+        ]
+        self.assertEqual(
+            [button.properties["label"] for button in buttons],
+            ["Retry", "Settings"],
+        )
+        application.do_shutdown()
+
+    def test_controller_poll_coalesces_while_one_refresh_is_pending(self) -> None:
+        module, _idle = _load_desktop_app()
+        application = module.DesktopApplication()
+        callbacks = []
+
+        def submit(_operation, callback):
+            callbacks.append(callback)
+            return True
+
+        with mock.patch.object(application._worker, "submit", side_effect=submit) as worker:
+            application._refresh_controller()
+            application._refresh_controller()
+            worker.assert_called_once()
+        self.assertTrue(application._controller_refresh_pending)
+        callbacks[0](True, ())
+        self.assertFalse(application._controller_refresh_pending)
+        application.do_shutdown()
+
+    def test_transient_profile_reconciliation_is_retried_on_the_next_poll(self) -> None:
+        module, idle = _load_desktop_app()
+        home = _profile("home")
+        view = module.ProfileView(
+            home,
+            Path("/mnt/home"),
+            "https://home.example.test",
+            module.ProfileState.MOUNTED,
+        )
+        with (
+            mock.patch.object(module, "profiles", return_value=(home,)),
+            mock.patch.object(
+                module,
+                "reconcile_profile",
+                side_effect=(RuntimeError("systemd busy"), None),
+            ) as reconcile,
+            mock.patch.object(module, "inspect_profile", return_value=view),
+        ):
+            application = module.DesktopApplication()
+            application._refresh_controller()
+            idle.run_next()
+            application._refresh_controller()
+            idle.run_next()
+        self.assertEqual(reconcile.call_count, 2)
+        application.do_shutdown()
+
+    def test_one_failed_profile_keeps_healthy_rows(self) -> None:
+        module, idle = _load_desktop_app()
+        broken = _profile("broken")
+        home = _profile("home")
+        healthy = module.ProfileView(
+            home,
+            Path("/mnt/home"),
+            "https://home.example.test",
+            module.ProfileState.MOUNTED,
+        )
+        with (
+            mock.patch.object(module, "profiles", return_value=(broken, home)),
+            mock.patch.object(
+                module,
+                "inspect_profile",
+                side_effect=(RuntimeError("invalid config"), healthy),
+            ),
+        ):
+            application = module.DesktopApplication()
+            application.do_activate()
+            application._refresh_controller()
+            idle.run_next()
+
+        self.assertEqual(
+            [view.state for view in application._controller_views],
+            [module.ProfileState.FAILED, module.ProfileState.MOUNTED],
+        )
+        self.assertEqual(len(application._controller_rows), 2)
+        failed_buttons = [
+            child
+            for child in application._controller_rows[0].children[-1].children
+            if isinstance(child, _Button)
+        ]
+        self.assertEqual(
+            [button.properties["label"] for button in failed_buttons],
+            ["Settings"],
+        )
+        application.do_shutdown()
+
+    def test_add_uses_native_folder_picker_and_defaults_to_enabled(self) -> None:
+        module, _idle = _load_desktop_app()
+        application = module.DesktopApplication()
+        application.do_activate()
+
+        application._begin_add()
+        self.assertTrue(application._add_enabled.get_active())
+        grid = application._add_window.content.children[2]
+        labelled = {
+            child.properties.get("mnemonic_widget")
+            for child in grid.children
+            if isinstance(child, _Label)
+        }
+        self.assertTrue(
+            all(entry in labelled for entry in application._add_entries.values())
+        )
+        application._choose_add_mount(None)
+        assert _FileDialog.last is not None
+        self.assertIs(_FileDialog.last.parent, application._add_window)
+        selected = types.SimpleNamespace(get_path=lambda: "/mnt/new-library")
+        _FileDialog.last.callback(_FileDialog.last, selected)
+
+        self.assertEqual(
+            application._add_entries["mount_path"].get_text(),
+            "/mnt/new-library",
+        )
+        application._add_entries["read_key"].set_text("secret")
+        application._add_window.close()
+        self.assertIsNone(application._add_window)
+        self.assertEqual(application._add_entries, {})
+        application.do_shutdown()
+
+    def test_add_cannot_close_or_submit_twice_while_creation_is_pending(self) -> None:
+        module, _idle = _load_desktop_app()
+        application = module.DesktopApplication()
+        application.do_activate()
+        application._begin_add()
+        application._add_entries["profile_id"].set_text("home")
+        application._add_entries["server_url"].set_text(
+            "https://photos.example.test"
+        )
+        application._add_entries["mount_path"].set_text("/mnt/photos")
+        application._add_entries["read_key"].set_text("secret")
+
+        with mock.patch.object(
+            application._worker, "submit", return_value=True
+        ) as submit:
+            application._create_add_profile(None)
+            application._create_add_profile(None)
+
+        submit.assert_called_once()
+        self.assertTrue(application._add_pending)
+        self.assertFalse(application._add_button.sensitive)
+        application._add_window.close()
+        self.assertFalse(application._add_window.closed)
+        self.assertIsNotNone(application._add_window)
+
+        application._finish_add_profile(False, None)
+        self.assertFalse(application._add_pending)
+        self.assertTrue(application._add_button.sensitive)
+        application._add_window.close()
+        self.assertIsNone(application._add_window)
+        application.do_shutdown()
+
+    def test_remove_requires_exact_profile_id_and_shows_path_and_url(self) -> None:
+        module, idle = _load_desktop_app()
+        home = _profile("home")
+        view = module.ProfileView(
+            home,
+            Path("/mnt/home"),
+            "https://home.example.test",
+            module.ProfileState.DISABLED,
+        )
+        with (
+            mock.patch.object(module, "profiles", return_value=(home,)),
+            mock.patch.object(module, "inspect_profile", return_value=view),
+            mock.patch.object(module, "remove_profile") as remove,
+        ):
+            application = module.DesktopApplication()
+            application.do_activate()
+            application._refresh_controller()
+            idle.run_next()
+            application._confirm_remove(home)
+            self.assertIs(
+                application._remove_entry,
+                next(
+                    child.properties["mnemonic_widget"]
+                    for child in application._remove_window.content.children
+                    if isinstance(child, _Label)
+                    and "mnemonic_widget" in child.properties
+                ),
+            )
+            path, server = application._remove_window.content.children[2:4]
+            self.assertEqual(path.properties["max_width_chars"], 44)
+            self.assertEqual(server.properties["max_width_chars"], 44)
+            application._remove_entry.set_text("wrong")
+            application._remove_button.click()
+            remove.assert_not_called()
+            self.assertEqual(
+                application._remove_message.get_text(),
+                "Type home exactly to remove this Library.",
+            )
+            application._remove_entry.set_text("home")
+            application._remove_button.click()
+            idle.run_next()
+
+        remove.assert_called_once_with(home)
         application.do_shutdown()
 
     def test_selection_loads_exact_config_off_thread_and_enables_controls(self) -> None:
@@ -603,6 +995,9 @@ class DesktopApplicationTests(unittest.TestCase):
             "pending_uploads": 2,
             "upload_quarantined": 1,
             "mutation_enabled": False,
+            "lifecycle": "enabled",
+            "mounted": True,
+            "upload_attention": 0,
         }
         calls: list[tuple[Profile, str, object]] = []
         relayed: list[tuple[Profile, str]] = []
@@ -694,6 +1089,18 @@ class DesktopApplicationTests(unittest.TestCase):
         select.assert_called_once_with("home")
         self.assertEqual(application._profile, home)
         self.assertEqual(application._message.get_text(), "Refresh requested.")
+        application.do_shutdown()
+
+    def test_background_command_keeps_application_hidden(self) -> None:
+        module, _idle = _load_desktop_app()
+        application = module.DesktopApplication()
+
+        self.assertEqual(
+            application.do_command_line(_CommandLine(["desktop", "--background"])),
+            0,
+        )
+        self.assertIsNone(application._controller_window)
+        self.assertIsNone(application._window)
         application.do_shutdown()
 
     def test_stale_relay_does_not_switch_the_visible_profile(self) -> None:

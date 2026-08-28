@@ -14,14 +14,14 @@ The development mount has this root namespace:
 /
 ├── All/
 ├── Albums/<album>/
-├── People/<person>/
-├── by Date/YYYY/MM/DD/
-└── Favorites/
+└── People/<person>/
 ```
 
-`All` contains every visible asset. An asset can also appear in several Albums, People, one date directory, and Favorites. Every alias has the same inode and reports the number of visible aliases as its hardlink count. Aliases share original-byte cache, Pin, and mutation state.
+`All` contains every visible asset. An asset can also appear in several Albums and People. Every alias has the same inode and reports the number of visible aliases as its hardlink count. Aliases share original-byte cache, Pin, Favorite, and mutation state. Use the file manager's timestamp sorting instead of a separate date View, and Nautilus Starred instead of a separate Favorites View.
 
 Existing asset inodes are immutable. Applications can list, read, and copy them through ordinary read-only opens. A read-only remote open with `O_NOATIME` returns `EOPNOTSUPP` before it can download the original. Direct overwrite, truncation, rename, link, and metadata changes return `EROFS`.
+
+Existing asset files report mode `0400`. `All` itself is writable only so FUSE can admit a new staged upload or guarded delete; derived Views are read-only.
 
 Released 1.0 accepts create and unlink at the mount root. Development builds accept them only in `All`; every other View is read-only. Creating a new file stages private local bytes. Flush and `fsync` make those bytes locally durable but do not contact Immich. The last close seals a Pending upload, but the staged name and bytes remain readable until the upload finishes. One service-owned worker uploads it, verifies the returned asset, publishes the Library entry, and then removes the private copy. Temporary outages retry with bounded backoff; blocked jobs remain available for explicit Retry or confirmed Cancel. FUSE cannot report upload completion from `close`, so a successful close means only that the local Pending copy is durable.
 
@@ -85,13 +85,14 @@ printf '%s' "$IMMICH_KEY" | secret-tool store \
 unset IMMICH_KEY
 ```
 
-To upload files, create a separate mutation key with exactly these five permissions:
+To upload files or change Immich Favorites, create a separate mutation key with exactly these six permissions:
 
 - `user.read`
 - `asset.read`
 - `asset.view`
 - `asset.download`
 - `asset.upload`
+- `asset.update`
 
 If you enable remote deletion, also grant the mutation key:
 
@@ -153,13 +154,13 @@ systemctl --user status immich-on-demand@home.service
 
 Each Profile uses a literal `immich-on-demand@ID.service` instance, private socket, catalog, cache, upload queue, credentials, and journal stream. Equal or nested mount paths are refused. For one 2.0 release, `immich-on-demand.service` remains only as a compatibility entry point for the legacy unprofiled installation; it selects `default`, copies matching legacy credentials without deleting them, and migrates the exact local files before mounting.
 
-Retire a Profile only with its exact confirmation:
+The compatibility CLI can retire a Profile with its exact confirmation:
 
 ```bash
 immich-on-demand --profile home retire-profile --confirm-profile home
 ```
 
-Retirement disables and stops only that Profile's systemd unit (plus the compatibility singleton for `default`), refuses a still-mounted Library, and renames only `config.json` to `config.retired.json`. It makes no Immich request and retains the catalog, cached originals, Pending uploads, configuration, and Secret Service items. The retired ID remains reserved; there is no destructive purge command.
+Retirement disables and stops only that Profile's systemd unit (plus the compatibility singleton for `default`), refuses a still-mounted Library, and renames only `config.json` to `config.retired.json`. It makes no Immich request and retains the catalog, cached originals, Pending uploads, configuration, and Secret Service items. The controller's Disable and Remove actions described below replace this compatibility workflow for ordinary use.
 
 For foreground diagnostics, stop the user service and run:
 
@@ -211,7 +212,7 @@ Development builds also provide an explicit Restore command:
 immich-on-demand --profile home restore --asset 12345678-1234-4234-8234-123456789abc
 ```
 
-Restore requires `--enable-remote-delete` and a mutation key with exactly `user.read`, `asset.read`, `asset.view`, `asset.download`, `asset.upload`, `asset.copy`, and `asset.delete`. The service accepts only a canonical asset UUID for a known, trashed asset owned by the mutation user. Immediately before the restore request, the client fetches the current server features and requires literal `trash: true`.
+Restore requires `--enable-remote-delete` and a mutation key with exactly `user.read`, `asset.read`, `asset.view`, `asset.download`, `asset.upload`, `asset.update`, `asset.copy`, and `asset.delete`. The service accepts only a canonical asset UUID for a known, trashed asset owned by the mutation user. Immediately before the restore request, the client fetches the current server features and requires literal `trash: true`.
 
 A successful response must report that Immich restored exactly one asset. The service then exposes the existing catalog row and schedules a refresh. The Library name and inode do not change. Restore is never a filesystem side effect.
 
@@ -223,7 +224,19 @@ systemctl --user restart immich-on-demand@home.service
 
 ## Desktop integration in development
 
-The development tree contains a GTK 4 and libadwaita settings application plus a Nautilus 50 extension. Create a Profile with the CLI `configure` command; the settings application then selects one configured Profile at a time and edits its server, mount, cache policy, refresh interval, remote-delete policy, and Profile-tagged keys. Each background operation retains the Profile selected when it began. Saving settings does not restart a service.
+The GTK 4 and libadwaita application starts hidden once per graphical session and keeps one StatusNotifierItem present even when no Library is enabled. Activating the icon opens a compact, theme-adaptive Libraries window. Each row shows the mount path, Immich URL, current state, and the actions valid for that state. The icon menu itself contains only Open, Add, and Quit; Quit closes the controller and does not stop any Profile service.
+
+Open it immediately without waiting for the next login:
+
+```bash
+immich-on-demand-desktop
+```
+
+Add Library uses the native folder picker to select or create the exact empty Library root. It saves one new Profile and its keys, with Enable after adding checked by default. Enable persists the Profile lifecycle and starts its existing systemd user service. Disable immediately rejects new writes and unmounts, disables future automatic starts, and lets the same service finish any durable Pending uploads in the background. A blocked drain appears as Needs attention and sends a notification that opens the existing Upload controls.
+
+Remove is available only for a Disabled Profile with an empty, non-quarantined Upload queue. It requires the exact Profile ID and makes no Immich request. It removes that Profile's application-owned configuration, credentials, catalog, recovery data, cache, runtime files, and generated thumbnail records. It deliberately preserves the selected mount directory, system journals, user backups, and Nautilus-owned Starred records.
+
+The full settings window still edits one selected Profile's server, mount, cache policy, refresh interval, remote-delete policy, and Profile-tagged keys. Each background operation retains the Profile selected when it began. Saving settings does not restart a service.
 
 The `debian/` directory is a native-package candidate for Ubuntu Desktop 26.04 LTS amd64. It builds with Ubuntu's packaged PEP 517 tools, installs the same desktop and user-service files, and depends only on named Ubuntu packages. It never uses pip, a private virtual environment, or a local pyfuse3 build. This recipe is not an Ubuntu support claim until the documented install, upgrade, removal, and Nautilus matrices pass on that release.
 
@@ -245,7 +258,7 @@ sudo pacman -Rns immich-on-demand-git
 
 The GUI Restore control accepts one asset UUID. The UUID is transient and is not saved in configuration. The GUI also lists Pending uploads and exposes Retry and confirmed Cancel. These operations use the private control socket from its bounded worker and display only fixed success or failure text.
 
-Inside every configured, non-overlapping Profile mount, Nautilus routes folder actions, menus, emblems, and result relays to that Profile's private control socket. It adds folder actions for Refresh, Settings, and Manage Pending Uploads. A one-file selection can Pin, Unpin, retry a failed pinned download, or Evict its local copy. The extension returns no actions or emblems outside configured mounts.
+Inside every configured, non-overlapping Profile mount, Nautilus routes folder actions, menus, emblems, and result relays to that Profile's private control socket. It adds folder actions for Refresh, Settings, and Manage Pending Uploads. A one-file selection can Pin, Unpin, retry a failed pinned download, or Evict its local copy. The service watches Nautilus's native Starred state, sends each toggle to Immich with `asset.update`, and then gives every mounted alias the same star. Immich remains authoritative: an offline or rejected mutation restores the prior catalog state. Because Nautilus stores stars per URI, one asset with several aliases appears several times in Starred. The extension returns no actions or emblems outside configured mounts.
 
 The released version 1.0 Arch recipe does not install this desktop entry, the Nautilus loader, or the emblem icons. The following development-package checks remain open on the Reference system:
 

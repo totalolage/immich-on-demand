@@ -8,7 +8,7 @@ import secrets
 import stat
 from urllib.parse import urlsplit
 
-from .profiles import APP_ID
+from .profiles import APP_ID, _PROFILE_ID
 
 
 _CONFIG_NAME = "config.json"
@@ -284,6 +284,39 @@ def has_profile_api_keys(profile_id: str) -> bool:
     except Exception as error:
         raise RuntimeError(
             "could not inspect Profile API keys in Secret Service"
+        ) from error
+
+
+def delete_profile_api_keys(profile_id: str) -> None:
+    if not isinstance(profile_id, str) or _PROFILE_ID.fullmatch(profile_id) is None:
+        raise ValueError("invalid Profile ID")
+    query = {"application": APP_ID, "profile": profile_id}
+    expected_names = {"application", "profile", "server", "purpose"}
+
+    def selected(collection) -> list[object]:
+        result: list[object] = []
+        for item in collection.search_items(query):
+            attributes = _recognized_attributes(item.get_attributes())
+            if (
+                attributes is not None
+                and set(attributes) == expected_names
+                and attributes["application"] == APP_ID
+                and attributes["profile"] == profile_id
+                and isinstance(attributes["server"], str)
+                and attributes["purpose"] in {"read-only", "mutation"}
+            ):
+                result.append(item)
+        return result
+
+    try:
+        collection = _secret_collection()
+        for item in selected(collection):
+            item.delete()
+        if selected(collection):
+            raise RuntimeError("Profile API key remained after deletion")
+    except Exception as error:
+        raise RuntimeError(
+            "could not delete Profile API keys in Secret Service"
         ) from error
 
 

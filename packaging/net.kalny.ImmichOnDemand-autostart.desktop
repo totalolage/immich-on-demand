@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Immich On-Demand Status
+Comment=Show Immich On-Demand Library status
+Exec=immich-on-demand-desktop --background
+TryExec=immich-on-demand-desktop
+Icon=immich-on-demand
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

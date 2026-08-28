@@ -7,6 +7,7 @@ from immich_on_demand.immich import (
     MUTATION_PERMISSIONS,
     READ_PERMISSIONS,
     UPLOAD_PERMISSIONS,
+    WRITE_PERMISSIONS,
 )
 from immich_on_demand.settings import Settings
 
@@ -24,8 +25,13 @@ class AuthTest(unittest.TestCase):
         )
         self.assertEqual(UPLOAD_PERMISSIONS, core | {"asset.upload"})
         self.assertEqual(
+            WRITE_PERMISSIONS,
+            core | {"asset.upload", "asset.update"},
+        )
+        self.assertEqual(
             MUTATION_PERMISSIONS,
-            core | {"asset.upload", "asset.copy", "asset.delete"},
+            core
+            | {"asset.upload", "asset.update", "asset.copy", "asset.delete"},
         )
 
     def test_api_key_permissions_follow_the_profile_policy(self) -> None:
@@ -37,7 +43,7 @@ class AuthTest(unittest.TestCase):
         )
 
         self.assertEqual(api_key_permissions(read_only, "read-only"), READ_PERMISSIONS)
-        self.assertEqual(api_key_permissions(read_only, "mutation"), UPLOAD_PERMISSIONS)
+        self.assertEqual(api_key_permissions(read_only, "mutation"), WRITE_PERMISSIONS)
         self.assertEqual(api_key_permissions(destructive, "mutation"), MUTATION_PERMISSIONS)
 
 

@@ -260,3 +260,56 @@ def install_failed_thumbnail(
     }
     image = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
     return _atomic_png(destination, image, _metadata(source_path, mtime, original_size), values)
+
+
+def remove_thumbnail_records(
+    mount_path: Path, *, cache_home: Path | None = None
+) -> int:
+    prefix = f"{canonical_file_uri(mount_path).rstrip('/')}/"
+    thumbnail_root = _cache_home(cache_home) / "thumbnails"
+    if not os.path.lexists(thumbnail_root):
+        return 0
+    root_info = os.lstat(thumbnail_root)
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != os.getuid():
+        raise PermissionError("thumbnail cache root must be a directory owned by this user")
+
+    removed = 0
+    directories = tuple(Path(name) for name in THUMBNAIL_SIZES) + (
+        Path("fail/gnome-thumbnail-factory"),
+    )
+    for relative in directories:
+        directory = thumbnail_root / relative
+        if not os.path.lexists(directory):
+            continue
+        info = os.lstat(directory)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise PermissionError("thumbnail cache directory must be owned by this user")
+        for candidate in directory.iterdir():
+            try:
+                entry = os.lstat(candidate)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.getuid():
+                continue
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", Image.DecompressionBombWarning)
+                    with Image.open(candidate) as image:
+                        uri = image.info.get("Thumb::URI")
+                        valid = image.format == "PNG" and isinstance(uri, str)
+            except (
+                Image.DecompressionBombError,
+                Image.DecompressionBombWarning,
+                UnidentifiedImageError,
+                OSError,
+            ):
+                continue
+            if (
+                valid
+                and uri.startswith(prefix)
+                and candidate.name
+                == f"{md5(uri.encode(), usedforsecurity=False).hexdigest()}.png"
+            ):
+                candidate.unlink(missing_ok=True)
+                removed += 1
+    return removed

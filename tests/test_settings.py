@@ -9,6 +9,7 @@ from unittest.mock import patch
 from immich_on_demand.settings import (
     Settings,
     copy_legacy_api_keys_to_default,
+    delete_profile_api_keys,
     has_nondefault_profile_api_keys,
     has_profile_api_keys,
     load,
@@ -82,6 +83,37 @@ class _SecretCollection:
 
 
 class SettingsTest(unittest.TestCase):
+    def test_delete_profile_api_keys_removes_only_exact_profile_items(self) -> None:
+        home = self._attributes("home")
+        deleted = [
+            _SecretItem("one", home),
+            _SecretItem("duplicate", home),
+            _SecretItem("old-origin", {**home, "server": "https://old.example.test"}),
+            _SecretItem("mutation", self._attributes("home", "mutation")),
+        ]
+        kept = [
+            _SecretItem("work", self._attributes("work")),
+            _SecretItem("legacy", self._legacy_attributes("read-only")),
+            _SecretItem("extra", {**home, "extra": "keep"}),
+        ]
+        collection = _SecretCollection([*deleted, *kept])
+
+        with patch(
+            "immich_on_demand.settings._secret_collection",
+            return_value=collection,
+        ):
+            delete_profile_api_keys("home")
+
+        self.assertTrue(all(item.deleted for item in deleted))
+        self.assertTrue(all(not item.deleted for item in kept))
+        self.assertEqual(
+            collection.searches,
+            [
+                {"application": "immich-on-demand", "profile": "home"},
+                {"application": "immich-on-demand", "profile": "home"},
+            ],
+        )
+
     def test_has_profile_api_keys_accepts_only_the_complete_exact_schema(self) -> None:
         attributes = self._attributes("home")
         collection = _SecretCollection(

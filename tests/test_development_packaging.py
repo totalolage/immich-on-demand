@@ -29,10 +29,12 @@ class DevelopmentPackagingTests(unittest.TestCase):
             "python-pyfuse3",
             "python-secretstorage",
             "python-trio",
+            "tinysparql",
         ):
             self.assertIn(f"'{dependency}'", package)
         for destination in (
             "/usr/share/applications/net.kalny.ImmichOnDemand.desktop",
+            "/etc/xdg/autostart/net.kalny.ImmichOnDemand-autostart.desktop",
             "/usr/share/nautilus-python/extensions/immich-on-demand.py",
             "/usr/share/icons/hicolor/scalable/apps/immich-on-demand.svg",
             "/usr/share/icons/hicolor/scalable/emblems",
@@ -48,8 +50,13 @@ class DevelopmentPackagingTests(unittest.TestCase):
             "desktop-file-validate packaging/net.kalny.ImmichOnDemand.desktop",
             package,
         )
+        self.assertIn(
+            "desktop-file-validate packaging/net.kalny.ImmichOnDemand-autostart.desktop",
+            package,
+        )
         self.assertIn("checkdepends=('desktop-file-utils')", package)
         self.assertIn("for emblem in busy cached pinned recoverable", package)
+        self.assertIn("for status in offline attention", package)
         self.assertNotIn("systemctl", package)
         self.assertNotIn("sudo", package)
 

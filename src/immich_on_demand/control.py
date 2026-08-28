@@ -25,6 +25,7 @@ METHODS = frozenset(
         "uploads",
         "retry-upload",
         "cancel-upload",
+        "disable",
     }
 )
 _SECRET_FIELDS = frozenset(

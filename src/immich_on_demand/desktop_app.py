@@ -11,6 +11,17 @@ from uuid import UUID
 import gi
 import trio
 
+from .controller import (
+    ProfileState,
+    ProfileView,
+    create_profile,
+    disable_profile,
+    enable_profile,
+    inspect_profile,
+    reconcile_profile,
+    remove_profile,
+    retry_profile,
+)
 from .desktop import run_action
 from .profiles import Profile, manage_profile, profiles, select_profile
 from .settings import Settings, load, save, store_api_key
@@ -18,8 +29,9 @@ from .settings import Settings, load, save, store_api_key
 gi.require_version("Adw", "1")
 gi.require_version("Gio", "2.0")
 gi.require_version("Gtk", "4.0")
+gi.require_version("Pango", "1.0")
 
-from gi.repository import Adw, Gio, GLib, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 
 _APPLICATION_ID = "net.kalny.ImmichOnDemand"
@@ -60,6 +72,19 @@ _RESULT_MESSAGES = {
     "unpin-cached": "Pin removed; cached copy retained.",
     "unpin-error": "Could not remove Pin.",
 }
+_CONTROLLER_CSS = """
+.profile-row { padding: 10px 12px; }
+.pill {
+  border-radius: 999px;
+  padding: 3px 9px;
+  background-color: alpha(currentColor, 0.12);
+}
+"""
+
+
+def _css(widget, *classes: str) -> None:
+    if hasattr(widget, "set_css_classes"):
+        widget.set_css_classes(list(classes))
 
 
 def _parse_action(arguments: list[str]) -> tuple[str | None, str | None]:
@@ -68,7 +93,11 @@ def _parse_action(arguments: list[str]) -> tuple[str | None, str | None]:
     if arguments in (["--action", "status"], ["--action", "refresh"]):
         return arguments[1], None
     if len(arguments) == 4 and arguments[0] == "--action" and arguments[2] == "--uri":
-        if arguments[1] in {"evict", "pin", "unpin"}:
+        if arguments[1] in {
+            "evict",
+            "pin",
+            "unpin",
+        }:
             return arguments[1], arguments[3]
     raise ValueError("invalid desktop action")
 
@@ -197,13 +226,21 @@ async def _run_action_command(
             "upload_quarantined",
             "online",
             "mutation_enabled",
+            "lifecycle",
+            "mounted",
+            "upload_attention",
         }
-        booleans = {"online", "mutation_enabled"}
+        booleans = {"online", "mutation_enabled", "mounted"}
+        strings = {"lifecycle"}
         valid = (
             isinstance(result, dict)
             and set(result) == expected
             and all(type(result[name]) is bool for name in booleans)
-            and all(type(result[name]) is int for name in expected - booleans)
+            and result["lifecycle"] in {"enabled", "draining", "disabled"}
+            and all(
+                type(result[name]) is int
+                for name in expected - booleans - strings
+            )
         )
         _relay_result(
             profile,
@@ -224,7 +261,6 @@ async def _run_action_command(
         )
         _relay_result(profile, "evict-ok" if valid else "evict-error")
         return 0 if valid else 1
-
     if (
         action not in {"pin", "unpin"}
         or not isinstance(result, dict)
@@ -323,6 +359,31 @@ class DesktopApplication(Adw.Application):
         )
         self._worker = _Worker()
         self._window = None
+        self._controller_window = None
+        self._controller_list = None
+        self._controller_message = None
+        self._controller_rows: list[object] = []
+        self._controller_views: tuple[ProfileView, ...] = ()
+        self._controller_loaded = False
+        self._controller_refresh_pending = False
+        self._controller_focus = None
+        self._controller_add = None
+        self._controller_poll = 0
+        self._notified_attention: set[str] = set()
+        self._reconciled: set[str] = set()
+        self._status_icon = None
+        self._add_window = None
+        self._add_entries: dict[str, object] = {}
+        self._add_pending = False
+        self._add_button = None
+        self._add_cancel = None
+        self._add_enabled = None
+        self._add_remote_delete = None
+        self._add_message = None
+        self._remove_window = None
+        self._remove_entry = None
+        self._remove_message = None
+        self._remove_button = None
         self._profile: Profile | None = None
         self._profiles: tuple[Profile, ...] = ()
         self._profile_generation = 0
@@ -342,14 +403,71 @@ class DesktopApplication(Adw.Application):
         self._message = None
         self._save_button = None
 
+    def do_startup(self) -> None:
+        super().do_startup()
+        provider = Gtk.CssProvider()
+        provider.load_from_string(_CONTROLLER_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+        self.hold()
+        for name, callback in (
+            ("open", lambda *_args: self.do_activate()),
+            ("add", lambda *_args: self._open_add()),
+            ("quit", lambda *_args: self.quit()),
+        ):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", callback)
+            self.add_action(action)
+        profile_action = Gio.SimpleAction.new(
+            "open-uploads", GLib.VariantType.new("s")
+        )
+        profile_action.connect("activate", self._open_profile_action)
+        self.add_action(profile_action)
+        self._refresh_controller()
+        self._controller_poll = GLib.timeout_add_seconds(
+            2, self._refresh_controller
+        )
+
+    def do_dbus_register(self, connection, object_path) -> bool:
+        if not super().do_dbus_register(connection, object_path):
+            return False
+        from .status_icon import StatusIcon
+
+        self._status_icon = StatusIcon(
+            connection,
+            self.do_activate,
+            self._open_add,
+            self.quit,
+        )
+        return True
+
+    def do_dbus_unregister(self, connection, object_path) -> None:
+        if self._status_icon is not None:
+            self._status_icon.close()
+            self._status_icon = None
+        super().do_dbus_unregister(connection, object_path)
+
     def do_activate(self) -> None:
         if self._window is None:
             self._build_window()
             self._message.set_text("Select a Profile.")
-        self._window.present()
+        if self._controller_window is None:
+            self._build_controller()
+        self._controller_window.present()
+        if self._controller_focus is not None:
+            self._controller_focus.grab_focus()
 
     def do_command_line(self, command_line) -> int:
         arguments = list(command_line.get_arguments())[1:]
+        if arguments == ["--background"]:
+            return 0
+        if arguments == ["--add"]:
+            self.activate()
+            self._begin_add()
+            return 0
         profile = None
         result = None
         try:
@@ -385,9 +503,558 @@ class DesktopApplication(Adw.Application):
             self._message.set_text(_RESULT_MESSAGES[result])
         return 0
 
+    def _open_add(self) -> None:
+        self.do_activate()
+        self._begin_add()
+
+    def _open_profile_action(self, _action, parameter) -> None:
+        self.do_activate()
+        profile_id = parameter.get_string()
+        try:
+            profile = select_profile(profile_id)
+        except (RuntimeError, ValueError):
+            self._controller_message.set_text("Profile is not available.")
+            return
+        self._open_uploads(profile)
+
     def do_shutdown(self) -> None:
+        if self._controller_poll and hasattr(GLib, "source_remove"):
+            GLib.source_remove(self._controller_poll)
+        if self._status_icon is not None:
+            self._status_icon.close()
         self._worker.close()
         super().do_shutdown()
+
+    def _build_controller(self) -> None:
+        self._controller_window = Adw.ApplicationWindow(
+            application=self,
+            title="Immich On-Demand",
+            default_width=520,
+        )
+        self._controller_window.set_hide_on_close(True)
+        content = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            margin_bottom=16,
+            margin_start=16,
+            margin_end=16,
+        )
+        _css(content, "controller")
+        header = Adw.HeaderBar()
+        content.append(header)
+        title = Gtk.Label(label="Libraries", xalign=0)
+        _css(title, "title-1")
+        content.append(title)
+        self._controller_list = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=8,
+        )
+        profile_scroll = Gtk.ScrolledWindow(
+            vexpand=True,
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            max_content_height=480,
+            propagate_natural_height=True,
+        )
+        profile_scroll.set_child(self._controller_list)
+        content.append(profile_scroll)
+        self._controller_message = Gtk.Label(label="Loading Profiles…", xalign=0)
+        _css(self._controller_message, "dim-label")
+        content.append(self._controller_message)
+        add = Gtk.Button(label="Add Library")
+        _css(add, "suggested-action")
+        add.connect("clicked", self._begin_add)
+        content.append(add)
+        self._controller_add = add
+        self._controller_focus = add
+        self._controller_window.set_content(content)
+        if self._controller_loaded:
+            self._render_controller(self._controller_views)
+
+    @staticmethod
+    def _clear_box(box) -> None:
+        if hasattr(box, "get_first_child"):
+            child = box.get_first_child()
+            while child is not None:
+                following = child.get_next_sibling()
+                box.remove(child)
+                child = following
+        elif hasattr(box, "children"):
+            box.children.clear()
+
+    def _refresh_controller(self) -> bool:
+        if self._controller_refresh_pending:
+            return True
+
+        def inspect() -> tuple[ProfileView, ...]:
+            available = profiles()
+            for profile in available:
+                if profile.id in self._reconciled:
+                    continue
+                try:
+                    reconcile_profile(profile)
+                except Exception:
+                    continue
+                self._reconciled.add(profile.id)
+            result: list[ProfileView] = []
+            for profile in available:
+                try:
+                    result.append(inspect_profile(profile))
+                except Exception:
+                    result.append(
+                        ProfileView(
+                            profile,
+                            Path(f"Profile {profile.id} (mount unavailable)"),
+                            "Immich URL unavailable",
+                            ProfileState.FAILED,
+                            retryable=False,
+                        )
+                    )
+            return tuple(result)
+
+        self._controller_refresh_pending = True
+        if not self._worker.submit(inspect, self._finish_controller_refresh):
+            self._controller_refresh_pending = False
+            return True
+        return True
+
+    def _finish_controller_refresh(
+        self, success: bool, result: object
+    ) -> bool:
+        self._controller_refresh_pending = False
+        if not success or not isinstance(result, tuple) or not all(
+            isinstance(view, ProfileView) for view in result
+        ):
+            if self._controller_message is not None:
+                self._controller_message.set_text("Could not load Profiles.")
+            return False
+        changed = not self._controller_loaded or result != self._controller_views
+        self._controller_loaded = True
+        self._controller_views = result
+        self._update_attention_notifications(result)
+        if self._status_icon is not None:
+            self._status_icon.update(result)
+        if self._controller_list is not None and changed:
+            self._render_controller(result)
+        return False
+
+    def _render_controller(self, result: tuple[ProfileView, ...]) -> None:
+        available = tuple(view.profile for view in result)
+        if available != self._profiles:
+            self._profiles = available
+            model = Gtk.StringList.new(
+                ["Select a Profile", *(profile.id for profile in available)]
+            )
+            if hasattr(self._profile_selector, "set_model"):
+                self._profile_selector.set_model(model)
+            else:
+                self._profile_selector.model = model
+        self._clear_box(self._controller_list)
+        self._controller_rows.clear()
+        self._controller_focus = None
+        for view in result:
+            row = self._profile_row(view)
+            self._controller_rows.append(row)
+            self._controller_list.append(row)
+        self._controller_message.set_text(
+            "No Libraries yet." if not result else ""
+        )
+        if self._controller_focus is None:
+            self._controller_focus = self._controller_add
+
+    def _profile_row(self, view: ProfileView):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        _css(row, "card", "profile-row")
+        details = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True
+        )
+        path = Gtk.Label(label=str(view.path), xalign=0)
+        _css(path, "heading")
+        path.set_ellipsize(Pango.EllipsizeMode.END)
+        path.set_max_width_chars(44)
+        path.set_tooltip_text(str(view.path))
+        details.append(path)
+        server = Gtk.Label(label=view.server_origin, xalign=0)
+        _css(server, "dim-label", "caption")
+        server.set_ellipsize(Pango.EllipsizeMode.END)
+        server.set_max_width_chars(44)
+        server.set_tooltip_text(view.server_origin)
+        details.append(server)
+        row.append(details)
+        state = Gtk.Label(label=view.state.value)
+        semantic = {
+            ProfileState.MOUNTED: "success",
+            ProfileState.OFFLINE: "warning",
+            ProfileState.FINISHING: "warning",
+            ProfileState.NEEDS_ATTENTION: "error",
+            ProfileState.FAILED: "error",
+            ProfileState.ENABLING: "accent",
+            ProfileState.DISABLING: "accent",
+            ProfileState.DISABLED: "dim-label",
+        }[view.state]
+        _css(
+            state,
+            "pill",
+            semantic,
+            f"state-{view.state.name.lower().replace('_', '-')}",
+        )
+        row.append(state)
+        action = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        primary = None
+        if view.state is ProfileState.DISABLED:
+            enable = Gtk.Button(label="Enable")
+            enable.connect(
+                "clicked", lambda _button, selected=view.profile: self._enable(selected)
+            )
+            action.append(enable)
+            primary = enable
+        elif view.state is ProfileState.FAILED and view.retryable:
+            retry = Gtk.Button(label="Retry")
+            retry.connect(
+                "clicked",
+                lambda _button, selected=view.profile: self._profile_operation(
+                    selected, retry_profile, f"Retrying {selected.id}…"
+                ),
+            )
+            action.append(retry)
+            primary = retry
+        elif view.state in {
+            ProfileState.MOUNTED,
+            ProfileState.OFFLINE,
+            ProfileState.ENABLING,
+        }:
+            disable = Gtk.Button(label="Disable")
+            disable.connect(
+                "clicked", lambda _button, selected=view.profile: self._disable(selected)
+            )
+            action.append(disable)
+            primary = disable
+        if view.state is ProfileState.DISABLED:
+            remove = Gtk.Button(label="Remove")
+            _css(remove, "destructive-action")
+            remove.connect(
+                "clicked", lambda _button, selected=view.profile: self._confirm_remove(selected)
+            )
+            action.append(remove)
+            if primary is None:
+                primary = remove
+        if view.pending_uploads or view.state in {
+            ProfileState.FINISHING,
+            ProfileState.NEEDS_ATTENTION,
+        }:
+            uploads = Gtk.Button(label="Uploads")
+            uploads.connect(
+                "clicked",
+                lambda _button, selected=view.profile: self._open_uploads(selected),
+            )
+            action.append(uploads)
+            if primary is None:
+                primary = uploads
+        settings_button = Gtk.Button(label="Settings")
+        settings_button.connect(
+            "clicked", lambda _button, selected=view.profile: self._open_settings(selected)
+        )
+        action.append(settings_button)
+        if primary is None:
+            primary = settings_button
+        if self._controller_focus is None:
+            self._controller_focus = primary
+        row.append(action)
+        return row
+
+    def _profile_operation(self, profile: Profile, operation, pending: str) -> None:
+        self._controller_message.set_text(pending)
+        if not self._worker.submit(
+            lambda: operation(profile), self._finish_profile_operation
+        ):
+            self._controller_message.set_text("Controller is busy.")
+
+    def _finish_profile_operation(self, success: bool, _result: object) -> bool:
+        self._controller_message.set_text(
+            "" if success else "The Profile action failed."
+        )
+        self._refresh_controller()
+        return False
+
+    def _enable(self, profile: Profile) -> None:
+        self._profile_operation(profile, enable_profile, f"Enabling {profile.id}…")
+
+    def _disable(self, profile: Profile) -> None:
+        self._profile_operation(
+            profile, disable_profile, f"Disabling {profile.id}…"
+        )
+
+    def _open_settings(self, profile: Profile) -> None:
+        if not self._choose_profile(profile):
+            self._controller_message.set_text("Profile is not available.")
+            return
+        self._window.present()
+
+    def _open_uploads(self, profile: Profile) -> None:
+        self._open_settings(profile)
+        captured = self._capture_profile()
+        if captured is not None:
+            self._submit_upload_refresh(*captured)
+
+    def _begin_add(self, _button=None) -> None:
+        if self._add_window is not None:
+            self._add_window.present()
+            return
+        self._add_window = Adw.ApplicationWindow(
+            application=self,
+            title="Add Library",
+            default_width=520,
+        )
+        self._add_window.connect("close-request", self._add_closed)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        content.append(Adw.HeaderBar())
+        heading = Gtk.Label(label="Connect an Immich Library", xalign=0)
+        _css(heading, "title-1")
+        content.append(heading)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=10)
+        content.append(grid)
+        fields = (
+            ("profile_id", "Profile ID", True),
+            ("server_url", "Immich URL", True),
+            ("mount_path", "Library folder", True),
+            ("read_key", "Read-only API key", False),
+            ("mutation_key", "Mutation API key", False),
+        )
+        for row, (name, label, visible) in enumerate(fields):
+            field_label = Gtk.Label(label=label, xalign=0)
+            grid.attach(field_label, 0, row, 1, 1)
+            entry = Gtk.Entry(hexpand=True)
+            field_label.set_mnemonic_widget(entry)
+            entry.set_visibility(visible)
+            if name == "mount_path" and hasattr(entry, "set_editable"):
+                entry.set_editable(False)
+            grid.attach(entry, 1, row, 1, 1)
+            self._add_entries[name] = entry
+        choose = Gtk.Button(label="Choose…")
+        choose.connect("clicked", self._choose_add_mount)
+        grid.attach(choose, 2, 2, 1, 1)
+        self._add_remote_delete = Gtk.CheckButton(
+            label="Allow delete and replacement"
+        )
+        content.append(self._add_remote_delete)
+        self._add_enabled = Gtk.CheckButton(label="Enable after adding")
+        self._add_enabled.set_active(True)
+        content.append(self._add_enabled)
+        self._add_message = Gtk.Label(label="", xalign=0)
+        _css(self._add_message, "dim-label")
+        content.append(self._add_message)
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.connect("clicked", lambda _button: self._close_add())
+        actions.append(cancel)
+        create = Gtk.Button(label="Add Library")
+        _css(create, "suggested-action")
+        create.connect("clicked", self._create_add_profile)
+        actions.append(create)
+        self._add_cancel = cancel
+        self._add_button = create
+        content.append(actions)
+        self._add_window.set_content(content)
+        self._add_window.present()
+
+    def _close_add(self) -> None:
+        window = self._add_window
+        self._add_closed()
+        if window is not None:
+            window.close()
+
+    def _add_closed(self, *_arguments) -> bool:
+        if self._add_pending:
+            return True
+        for name in ("read_key", "mutation_key"):
+            entry = self._add_entries.get(name)
+            if entry is not None:
+                entry.set_text("")
+        self._add_window = None
+        self._add_entries = {}
+        self._add_enabled = None
+        self._add_remote_delete = None
+        self._add_message = None
+        self._add_button = None
+        self._add_cancel = None
+        return False
+
+    def _choose_add_mount(self, _button) -> None:
+        dialog = Gtk.FileDialog(title="Choose an empty Library folder")
+        dialog.select_folder(self._add_window, None, self._finish_add_mount)
+
+    def _finish_add_mount(self, dialog, result) -> None:
+        try:
+            selected = dialog.select_folder_finish(result)
+            path = selected.get_path()
+            if not path:
+                raise ValueError
+            self._add_entries["mount_path"].set_text(path)
+            self._add_message.set_text("")
+        except Exception:
+            self._add_message.set_text("No Library folder was selected.")
+
+    def _create_add_profile(self, _button) -> None:
+        if self._add_pending:
+            return
+        try:
+            settings = Settings(
+                self._add_entries["server_url"].get_text().strip(),
+                Path(self._add_entries["mount_path"].get_text()).resolve(),
+                remote_delete=self._add_remote_delete.get_active(),
+            )
+            profile_id = self._add_entries["profile_id"].get_text().strip()
+            read_key = self._add_entries["read_key"].get_text()
+            mutation_key = self._add_entries["mutation_key"].get_text()
+            enabled = self._add_enabled.get_active()
+        except (OSError, TypeError, ValueError):
+            self._add_message.set_text("Check the Profile ID, URL, and folder.")
+            return
+        if not self._worker.submit(
+            lambda: create_profile(
+                profile_id,
+                settings,
+                read_key,
+                mutation_key,
+                enabled=enabled,
+            ),
+            self._finish_add_profile,
+        ):
+            self._add_message.set_text("Controller is busy.")
+            return
+        self._add_pending = True
+        self._add_button.set_sensitive(False)
+        self._add_cancel.set_sensitive(False)
+        self._add_entries["read_key"].set_text("")
+        self._add_entries["mutation_key"].set_text("")
+        self._add_message.set_text("Adding Library…")
+
+    def _finish_add_profile(self, success: bool, result: object) -> bool:
+        self._add_pending = False
+        if not success or not isinstance(result, Profile):
+            if self._add_message is not None:
+                self._add_message.set_text("Could not add the Library.")
+                self._add_button.set_sensitive(True)
+                self._add_cancel.set_sensitive(True)
+            return False
+        self._close_add()
+        self._refresh_controller()
+        return False
+
+    def _confirm_remove(self, profile: Profile) -> None:
+        view = next(
+            (candidate for candidate in self._controller_views if candidate.profile == profile),
+            None,
+        )
+        if view is None or view.state is not ProfileState.DISABLED:
+            self._controller_message.set_text(
+                "The Profile must be Disabled before removal."
+            )
+            return
+        if self._remove_window is not None:
+            self._remove_window.close()
+        self._remove_window = Adw.ApplicationWindow(
+            application=self,
+            title="Remove Library",
+            default_width=480,
+        )
+        self._remove_window.connect("close-request", self._remove_closed)
+        if hasattr(self._remove_window, "set_transient_for"):
+            self._remove_window.set_transient_for(self._controller_window)
+            self._remove_window.set_modal(True)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        content.append(Adw.HeaderBar())
+        heading = Gtk.Label(label="Remove this Library?", xalign=0)
+        _css(heading, "title-1")
+        content.append(heading)
+        path = Gtk.Label(label=str(view.path), xalign=0)
+        path.set_ellipsize(Pango.EllipsizeMode.END)
+        path.set_max_width_chars(44)
+        path.set_tooltip_text(str(view.path))
+        content.append(path)
+        server = Gtk.Label(label=view.server_origin, xalign=0)
+        _css(server, "dim-label")
+        server.set_ellipsize(Pango.EllipsizeMode.END)
+        server.set_max_width_chars(44)
+        server.set_tooltip_text(view.server_origin)
+        content.append(server)
+        warning = Gtk.Label(
+            label=(
+                "This removes local settings, credentials, catalog, uploads, and "
+                "cached files. Immich is not changed."
+            ),
+            xalign=0,
+        )
+        warning.set_wrap(True)
+        content.append(warning)
+        confirm_label = Gtk.Label(label=f"Type {profile.id} to confirm", xalign=0)
+        content.append(confirm_label)
+        self._remove_entry = Gtk.Entry(hexpand=True)
+        confirm_label.set_mnemonic_widget(self._remove_entry)
+        content.append(self._remove_entry)
+        self._remove_message = Gtk.Label(label="", xalign=0)
+        _css(self._remove_message, "error")
+        content.append(self._remove_message)
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.connect("clicked", lambda _button: self._close_remove())
+        actions.append(cancel)
+        self._remove_button = Gtk.Button(label="Remove permanently")
+        _css(self._remove_button, "destructive-action")
+        self._remove_button.connect(
+            "clicked", lambda _button: self._remove_confirmed(profile)
+        )
+        actions.append(self._remove_button)
+        content.append(actions)
+        self._remove_window.set_content(content)
+        self._remove_window.present()
+
+    def _remove_confirmed(self, profile: Profile) -> None:
+        if self._remove_entry.get_text() != profile.id:
+            self._remove_message.set_text(
+                f"Type {profile.id} exactly to remove this Library."
+            )
+            return
+        self._close_remove()
+        self._profile_operation(profile, remove_profile, f"Removing {profile.id}…")
+
+    def _close_remove(self) -> None:
+        window = self._remove_window
+        self._remove_closed()
+        if window is not None:
+            window.close()
+
+    def _remove_closed(self, *_arguments) -> bool:
+        if self._remove_entry is not None:
+            self._remove_entry.set_text("")
+        self._remove_window = None
+        self._remove_entry = None
+        self._remove_message = None
+        self._remove_button = None
+        return False
+
+    def _update_attention_notifications(
+        self, views: tuple[ProfileView, ...]
+    ) -> None:
+        attention = {
+            view.profile.id
+            for view in views
+            if view.state is ProfileState.NEEDS_ATTENTION
+        }
+        if not hasattr(Gio, "Notification"):
+            self._notified_attention = attention
+            return
+        for profile_id in attention - self._notified_attention:
+            notification = Gio.Notification.new("Upload needs attention")
+            notification.set_body(
+                f"Profile {profile_id} has a Pending upload that cannot continue."
+            )
+            notification.set_default_action_and_target(
+                "app.open-uploads", GLib.Variant("s", profile_id)
+            )
+            self.send_notification(f"upload-attention-{profile_id}", notification)
+        for profile_id in self._notified_attention - attention:
+            self.withdraw_notification(f"upload-attention-{profile_id}")
+        self._notified_attention = attention
 
     def _build_window(self) -> None:
         self._window = Adw.ApplicationWindow(
@@ -395,6 +1062,7 @@ class DesktopApplication(Adw.Application):
             title="Immich On-Demand",
             default_width=560,
         )
+        self._window.set_hide_on_close(True)
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         content.append(Adw.HeaderBar())
         grid = Gtk.Grid(

@@ -18,7 +18,7 @@ Expose the existing Immich restore operation through the service and CLI, then a
 
 ## Answer
 
-The CLI exposes `immich-on-demand restore --asset UUID`. Restore requires the `--enable-remote-delete` opt-in. At startup, the service requires the mutation key to have exactly `user.read`, `asset.read`, `asset.view`, `asset.download`, `asset.upload`, `asset.copy`, and `asset.delete`. The service accepts only a canonical UUID for a known, trashed asset owned by the mutation user.
+The CLI exposes `immich-on-demand restore --asset UUID`. Restore requires the `--enable-remote-delete` opt-in. At startup, the service requires the mutation key to have exactly `user.read`, `asset.read`, `asset.view`, `asset.download`, `asset.upload`, `asset.update`, `asset.copy`, and `asset.delete`. The service accepts only a canonical UUID for a known, trashed asset owned by the mutation user.
 
 Before every Restore, the Immich client fetches the current server features and requires literal `trash: true`. It sends one asset UUID to `POST /trash/restore/assets` and accepts only an integer response count of one. Generic client and control errors do not include response bodies or credentials.
 

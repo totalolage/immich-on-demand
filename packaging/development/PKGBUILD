@@ -22,6 +22,7 @@ depends=(
   'python-pyfuse3'
   'python-secretstorage'
   'python-trio'
+  'tinysparql'
 )
 makedepends=('git' 'python-build' 'python-flit-core' 'python-installer')
 checkdepends=('desktop-file-utils')
@@ -49,6 +50,7 @@ check() {
   cd "$_project"
   PYTHONPATH="$PWD/src" python -m unittest discover -s tests
   desktop-file-validate packaging/net.kalny.ImmichOnDemand.desktop
+  desktop-file-validate packaging/net.kalny.ImmichOnDemand-autostart.desktop
 }
 
 package() {
@@ -60,10 +62,17 @@ package() {
     "$pkgdir/usr/lib/systemd/user/immich-on-demand@.service"
   install -Dm644 packaging/net.kalny.ImmichOnDemand.desktop \
     "$pkgdir/usr/share/applications/net.kalny.ImmichOnDemand.desktop"
+  install -Dm644 packaging/net.kalny.ImmichOnDemand-autostart.desktop \
+    "$pkgdir/etc/xdg/autostart/net.kalny.ImmichOnDemand-autostart.desktop"
   install -Dm644 packaging/immich-on-demand-nautilus.py \
     "$pkgdir/usr/share/nautilus-python/extensions/immich-on-demand.py"
   install -Dm644 packaging/icons/immich-on-demand.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/immich-on-demand.svg"
+  local status
+  for status in offline attention; do
+    install -Dm644 "packaging/icons/immich-on-demand-$status.svg" \
+      "$pkgdir/usr/share/icons/hicolor/scalable/apps/immich-on-demand-$status.svg"
+  done
   local emblem
   for emblem in busy cached pinned recoverable; do
     install -Dm644 "packaging/icons/immich-on-demand-$emblem.svg" \

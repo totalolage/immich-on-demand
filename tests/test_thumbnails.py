@@ -16,6 +16,7 @@ from immich_on_demand.thumbnails import (
     install_failed_thumbnail,
     install_thumbnail,
     prepare_thumbnail_cache,
+    remove_thumbnail_records,
     thumbnail_cache_path,
     thumbnail_is_current,
 )
@@ -28,6 +29,31 @@ def preview(width: int = 800, height: int = 400) -> bytes:
 
 
 class ThumbnailTest(unittest.TestCase):
+    def test_removes_only_exact_records_beneath_one_library_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "cache"
+            selected = root / "Selected"
+            other = root / "Other"
+            selected.mkdir()
+            other.mkdir()
+            selected_success = install_thumbnail(
+                preview(), selected / "All/photo.jpg", 1, 2, cache_home=cache
+            )
+            selected_failure = install_failed_thumbnail(
+                selected / "Albums/Trip/photo.jpg", 1, 2, cache_home=cache
+            )
+            other_success = install_thumbnail(
+                preview(), other / "All/photo.jpg", 1, 2, cache_home=cache
+            )
+
+            self.assertEqual(remove_thumbnail_records(selected, cache_home=cache), 2)
+
+            self.assertFalse(selected_success.exists())
+            self.assertFalse(selected_failure.exists())
+            self.assertTrue(other_success.exists())
+            self.assertTrue(selected.is_dir())
+
     def test_prepares_failure_before_removing_a_stale_success(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

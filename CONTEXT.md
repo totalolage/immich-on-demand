@@ -77,12 +77,28 @@ A local instruction to keep an asset's original Hydrated and exempt from Evictio
 _Avoid_: Favorite, download
 
 **Favorite**:
-Immich metadata that marks an asset for the user's Favorite View. A Favorite does not keep the original Hydrated.
-_Avoid_: Pin, starred local file
+Immich metadata projected onto every asset alias through Nautilus Starred. A Favorite does not keep the original Hydrated.
+_Avoid_: Pin
 
 **Profile**:
-One Immich server, one authenticated Immich user, one mount, and their isolated local state. Version 1.0 supports one Profile; development 2.0 requires an explicit Profile ID and can retire it without deleting its retained state.
+One Immich server, one authenticated Immich user, one mount, and their isolated local state. Development 2.0 requires an explicit Profile ID.
 _Avoid_: Account, instance
+
+**Enabled Profile**:
+A configured Profile whose user service is enabled for future graphical sessions. Its current runtime state may be mounting, mounted, offline, or failed.
+_Avoid_: Mounted Profile, active Profile
+
+**Draining Profile**:
+A configured Profile that rejects new writes and has no mount while its disabled user service finishes durable Pending uploads. It becomes Disabled only when its Upload queue and quarantine are empty.
+_Avoid_: Detached uploads, disabled Profile
+
+**Disabled Profile**:
+A configured Profile whose user service is disabled and stopped, with an empty Upload queue, while its configuration, credentials, and local state remain available for later Enable.
+_Avoid_: Unmounted Profile, retired Profile
+
+**Profile removal**:
+Permanently deleting one Disabled Profile's application-owned configuration, credentials, state, recovery data, cache, runtime files, and generated thumbnail records without making an Immich request. Removal requires an empty Upload queue and makes the Profile ID reusable.
+_Avoid_: Disable, unmount, Remote deletion
 
 **Protected library**:
 Every Immich asset that existed before mutation testing began. Tests may read these assets but must never change or delete them.

@@ -38,7 +38,7 @@ async def run_action(
     confirm_name: str | None = None,
 ):
     if (
-        action in {"status", "refresh"}
+        action in {"status", "refresh", "disable"}
         and target is None
         and revision is None
         and confirm_name is None

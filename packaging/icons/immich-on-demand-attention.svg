@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <title>Immich On-Demand needs attention</title>
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="#b5472b"/>
+  <rect x="28" y="29" width="72" height="57" rx="9" fill="none" stroke="#fff" stroke-width="7"/>
+  <circle cx="48" cy="48" r="8" fill="#fff"/>
+  <path d="M34 75 52 59l13 11 10-9 19 14" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M64 94v11" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round"/>
+  <circle cx="64" cy="114" r="4" fill="#fff"/>
+</svg>

@@ -46,12 +46,20 @@ from .immich import (
     MUTATION_PERMISSIONS,
     READ_PERMISSIONS,
     ServerSession,
-    UPLOAD_PERMISSIONS,
+    WRITE_PERMISSIONS,
 )
 from .library import Library
 from .model import Asset
+from .nautilus_stars import NautilusStars, NautilusStarsError, StarChange
 from .previewer import populate_previews
-from .profiles import Profile, ProfileError, claim_service
+from .profiles import (
+    Profile,
+    ProfileError,
+    ProfileLifecycle,
+    claim_service,
+    read_profile_lifecycle,
+    write_profile_lifecycle,
+)
 from .settings import Settings, load_api_key
 from .thumbnails import prepare_thumbnail_cache
 from .uploads import (
@@ -87,6 +95,80 @@ async def _queue_call(
     function: Callable[..., Any], /, *args: Any, **kwargs: Any
 ) -> Any:
     return await trio.to_thread.run_sync(partial(function, *args, **kwargs))
+
+
+def _favorite_paths(catalog: Catalog, mount_path: Path) -> set[Path]:
+    return {
+        mount_path.joinpath(*alias.parts)
+        for entry in catalog.list_visible()
+        if entry.asset.is_favorite
+        for alias in catalog.aliases(entry.asset.id)
+    }
+
+
+async def _apply_star_changes(
+    stars: NautilusStars,
+    catalog: Catalog,
+    library: Library,
+    mount_path: Path,
+    changes: tuple[StarChange, ...],
+) -> None:
+    intents: dict[str, tuple[CatalogFile, bool] | None] = {}
+    for change in changes:
+        entry = _catalog_file_from_uri(change.path.as_uri(), mount_path, catalog)
+        if entry is None:
+            continue
+        previous = intents.get(entry.asset.id)
+        if previous is not None and previous[1] != change.starred:
+            intents[entry.asset.id] = None
+        elif entry.asset.id not in intents:
+            intents[entry.asset.id] = (entry, change.starred)
+    for intent in intents.values():
+        if intent is None:
+            continue
+        entry, value = intent
+        try:
+            await library.remote_favorite(entry, value)
+        except Exception as error:
+            LOGGER.warning("native star mutation failed: %s", type(error).__name__)
+    await trio.to_thread.run_sync(stars.replace, _favorite_paths(catalog, mount_path))
+
+
+async def _nautilus_star_worker(
+    stars: NautilusStars,
+    catalog: Catalog,
+    library: Library,
+    mount_path: Path,
+    *,
+    task_status: trio.TaskStatus[None] = trio.TASK_STATUS_IGNORED,
+) -> None:
+    revision = -1
+    task_status.started()
+    while True:
+        try:
+            if not stars.initialized:
+                await trio.to_thread.run_sync(
+                    stars.replace, _favorite_paths(catalog, mount_path)
+                )
+                revision = catalog.revision()
+            else:
+                changes = await trio.to_thread.run_sync(stars.observe)
+                if changes:
+                    await _apply_star_changes(
+                        stars, catalog, library, mount_path, changes
+                    )
+                    revision = catalog.revision()
+            current_revision = catalog.revision()
+            if stars.initialized and current_revision != revision:
+                await trio.to_thread.run_sync(
+                    stars.replace, _favorite_paths(catalog, mount_path)
+                )
+                revision = catalog.revision()
+        except NautilusStarsError as error:
+            LOGGER.warning("native star synchronization failed: %s", type(error).__name__)
+            await trio.sleep(5)
+            continue
+        await trio.sleep(0.5)
 
 
 def _check_mountpoint(path: Path) -> None:
@@ -595,6 +677,7 @@ async def _process_upload(
     on_upload_finished: Callable[[str], Awaitable[None] | None] | None = None,
     *,
     content_cache: ContentCache | None = None,
+    retry_ambiguous: bool | Callable[[], bool] = True,
 ) -> None:
     if job.server_origin != settings.server_origin:
         await _block_upload(queue, job.id, UploadErrorCode.PROFILE_MISMATCH)
@@ -839,7 +922,15 @@ async def _process_upload(
     except (ImmichUnavailableError, ImmichRetryableError):
         await _retry_upload(queue, current, UploadErrorCode.UPLOAD_UNAVAILABLE)
     except ImmichResponseError:
-        if (
+        if not (
+            retry_ambiguous()
+            if callable(retry_ambiguous)
+            else retry_ambiguous
+        ):
+            await _block_upload(
+                queue, current.id, UploadErrorCode.AMBIGUOUS_RESPONSE
+            )
+        elif (
             current.candidate_asset_id is None
             or current.state is UploadState.REPLACING
         ):
@@ -887,11 +978,21 @@ async def _upload_worker(
     online: list[bool],
     on_uploaded: Callable[[CatalogAsset], Awaitable[None]],
     on_upload_finished: Callable[[str], Awaitable[None] | None] | None = None,
+    lifecycle: list[ProfileLifecycle] | None = None,
 ) -> None:
     while True:
         ready = online[0] and library.mutation_enabled
         job = await _queue_call(queue.next_due) if ready else None
         if job is not None:
+            if (
+                lifecycle is not None
+                and lifecycle[0] is ProfileLifecycle.DRAINING
+                and job.error is UploadErrorCode.AMBIGUOUS_RESPONSE
+            ):
+                await _block_upload(
+                    queue, job.id, UploadErrorCode.AMBIGUOUS_RESPONSE
+                )
+                continue
             await _process_upload(
                 queue,
                 catalog,
@@ -903,6 +1004,10 @@ async def _upload_worker(
                 on_uploaded,
                 on_upload_finished,
                 content_cache=content_cache,
+                retry_ambiguous=lambda: (
+                    lifecycle is None
+                    or lifecycle[0] is ProfileLifecycle.ENABLED
+                ),
             )
             continue
         delay = await _queue_call(_next_upload_delay, queue) if ready else None
@@ -961,7 +1066,11 @@ def _trusted_profile(
 
 
 async def _validate_access(
-    profile: Profile, settings: Settings, read_client: ImmichClient
+    profile: Profile,
+    settings: Settings,
+    read_client: ImmichClient,
+    *,
+    tolerate_mutation_failure: bool = False,
 ) -> tuple[ServerSession, ImmichClient | None, ServerSession | None]:
     read_session = await read_client.validate()
     try:
@@ -970,18 +1079,31 @@ async def _validate_access(
         )
     except RuntimeError as error:
         if not _missing_mutation_key(error):
-            raise
+            if not tolerate_mutation_failure:
+                raise
+            LOGGER.warning(
+                "Upload drain mutation credentials are unavailable: %s",
+                type(error).__name__,
+            )
         return read_session, None, None
 
     mutation_client = ImmichClient(settings.server_url, mutation_key)
     try:
-        permissions = MUTATION_PERMISSIONS if settings.remote_delete else UPLOAD_PERMISSIONS
+        permissions = MUTATION_PERMISSIONS if settings.remote_delete else WRITE_PERMISSIONS
         mutation_session = await mutation_client.validate(permissions)
         if mutation_session.owner_id != read_session.owner_id:
             raise RuntimeError(
                 "read-only and mutation keys belong to different Immich users"
             )
         return read_session, mutation_client, mutation_session
+    except Exception as error:
+        await mutation_client.close()
+        if not tolerate_mutation_failure:
+            raise
+        LOGGER.warning(
+            "Upload drain mutation validation failed: %s", type(error).__name__
+        )
+        return read_session, None, None
     except BaseException:
         await mutation_client.close()
         raise
@@ -1114,6 +1236,58 @@ async def _offline_worker(
         return
 
 
+async def _drain_reconnect_worker(
+    profile: Profile,
+    settings: Settings,
+    read_client: ImmichClient,
+    read_key: str,
+    trusted_profile: TrustedProfile,
+    library: Library,
+    content_cache: ContentCache,
+    mutation_clients: list[ImmichClient],
+    online: list[bool],
+    upload_requests: trio.MemorySendChannel[bool],
+    failed: list[bool],
+    *,
+    task_status: trio.TaskStatus[None] = trio.TASK_STATUS_IGNORED,
+) -> None:
+    task_status.started()
+    attempt = 0
+    while not online[0]:
+        await trio.sleep(OFFLINE_RETRY_DELAYS[min(attempt, len(OFFLINE_RETRY_DELAYS) - 1)])
+        attempt += 1
+        mutation_client: ImmichClient | None = None
+        try:
+            read_session, mutation_client, mutation_session = await _validate_access(
+                profile, settings, read_client
+            )
+            candidate = _trusted_profile(settings, read_session, read_key)
+            if (
+                candidate.server_origin != trusted_profile.server_origin
+                or candidate.owner_id != trusted_profile.owner_id
+            ):
+                raise RuntimeError("validated server identity changed while draining")
+        except ImmichUnavailableError:
+            continue
+        except Exception as error:
+            LOGGER.error("Upload drain revalidation failed: %s", type(error).__name__)
+            if mutation_client is not None:
+                await mutation_client.close()
+            failed[0] = True
+            return
+        content_cache.enable_downloads()
+        if mutation_client is not None:
+            assert mutation_session is not None
+            mutation_clients.append(mutation_client)
+            library.enable_mutations(mutation_client, mutation_session)
+        online[0] = True
+        try:
+            upload_requests.send_nowait(True)
+        except trio.WouldBlock:
+            pass
+        return
+
+
 def _catalog_file_from_uri(
     uri: object, mount_path: Path, catalog: Catalog
 ) -> CatalogFile | None:
@@ -1164,7 +1338,11 @@ async def run_service(profile: Profile) -> None:
 
 
 async def _run_claimed_service(profile: Profile, settings: Settings) -> None:
-    _prepare_mountpoint(settings.mount_path)
+    lifecycle = [read_profile_lifecycle(profile)]
+    if lifecycle[0] is ProfileLifecycle.DISABLED:
+        return
+    if lifecycle[0] is ProfileLifecycle.ENABLED:
+        _prepare_mountpoint(settings.mount_path)
     cache_root = profile.cache
     _prepare_profile_root(cache_root, "cache")
     _prepare_profile_root(profile.data, "data")
@@ -1200,7 +1378,12 @@ async def _run_claimed_service(profile: Profile, settings: Settings) -> None:
             mutation_session: ServerSession | None = None
             try:
                 read_session, mutation_client, mutation_session = await _validate_access(
-                    profile, settings, read_client
+                    profile,
+                    settings,
+                    read_client,
+                    tolerate_mutation_failure=(
+                        lifecycle[0] is ProfileLifecycle.DRAINING
+                    ),
                 )
                 if mutation_client is not None:
                     mutation_clients.append(mutation_client)
@@ -1212,19 +1395,20 @@ async def _run_claimed_service(profile: Profile, settings: Settings) -> None:
                     raise RuntimeError(
                         "validated user does not match trusted catalog state"
                     )
-                await _full_refresh(
-                    catalog,
-                    read_client,
-                    read_session,
-                    trusted_profile,
-                    catalog_lock,
-                    settings.mount_path,
-                    tuple(
-                        job
-                        for job in await _queue_call(upload_queue.list)
-                        if job.operation is UploadOperation.REPLACEMENT
-                    ),
-                )
+                if lifecycle[0] is ProfileLifecycle.ENABLED:
+                    await _full_refresh(
+                        catalog,
+                        read_client,
+                        read_session,
+                        trusted_profile,
+                        catalog_lock,
+                        settings.mount_path,
+                        tuple(
+                            job
+                            for job in await _queue_call(upload_queue.list)
+                            if job.operation is UploadOperation.REPLACEMENT
+                        ),
+                    )
                 online = [True]
             except ImmichUnavailableError:
                 if mutation_client is not None:
@@ -1269,14 +1453,16 @@ async def _run_claimed_service(profile: Profile, settings: Settings) -> None:
                 mutation_session=mutation_session,
                 catalog_lock=catalog_lock,
             )
-            all_view = catalog.lookup(ROOT_INODE, "All")
-            if not isinstance(all_view, CatalogDirectory) or not all_view.mutation_root:
-                raise RuntimeError("trusted catalog All View is unavailable")
+            if lifecycle[0] is ProfileLifecycle.ENABLED:
+                all_view = catalog.lookup(ROOT_INODE, "All")
+                if not isinstance(all_view, CatalogDirectory) or not all_view.mutation_root:
+                    raise RuntimeError("trusted catalog All View is unavailable")
 
             requests, refreshes = trio.open_memory_channel[bool](1)
             pin_requests, pins = trio.open_memory_channel[bool](1)
             restore_requests, restores = trio.open_memory_channel[bool](1)
             upload_requests, uploads = trio.open_memory_channel[bool](1)
+            upload_wake = [upload_requests]
             pin_pending: dict[str, CatalogAsset | CatalogFile] = {}
             pin_inflight: set[str] = set()
             restore_pending: list[_RestoreJob] = []
@@ -1297,8 +1483,12 @@ async def _run_claimed_service(profile: Profile, settings: Settings) -> None:
             full_requested = [False]
             mount_ready = trio.Event()
             fatal_errors: list[str] = []
+            mounted = [False]
+            drain_failed = [False]
 
             async def on_uploaded(entry: CatalogAsset) -> None:
+                if not mounted[0]:
+                    return
                 invalidations: list[tuple[int, bytes]] = []
                 try:
                     if entry.asset.size is not None:
@@ -1346,7 +1536,7 @@ async def _run_claimed_service(profile: Profile, settings: Settings) -> None:
 
             def on_pending() -> None:
                 try:
-                    upload_requests.send_nowait(True)
+                    upload_wake[0].send_nowait(True)
                 except trio.WouldBlock:
                     pass
 
@@ -1358,26 +1548,58 @@ async def _run_claimed_service(profile: Profile, settings: Settings) -> None:
                     and job.owner_id == trusted_profile.owner_id
                 )
 
-            filesystem = ImmichFilesystem(
-                library,
-                catalog,
-                upload_queue,
-                settings.server_origin,
-                trusted_profile.owner_id,
-                on_pending=on_pending,
+            filesystem = (
+                ImmichFilesystem(
+                    library,
+                    catalog,
+                    upload_queue,
+                    settings.server_origin,
+                    trusted_profile.owner_id,
+                    on_pending=on_pending,
+                )
+                if lifecycle[0] is ProfileLifecycle.ENABLED
+                else None
             )
-            upload_finished = getattr(filesystem, "upload_finished", None)
+            upload_finished = (
+                getattr(filesystem, "upload_finished", None)
+                if filesystem is not None
+                else None
+            )
 
             async def status(params: dict[str, Any]) -> dict[str, Any]:
                 if params:
                     raise ValueError("status takes no parameters")
-                result = asdict(catalog.stats())
-                result["online"] = online[0]
-                result["mutation_enabled"] = library.mutation_enabled
-                result["pending_uploads"] = len(await current_uploads())
-                result["upload_quarantined"] = await trio.to_thread.run_sync(
+                jobs = await _queue_call(upload_queue.list)
+                quarantined = await trio.to_thread.run_sync(
                     lambda: upload_queue.quarantined_count
                 )
+                result = asdict(catalog.stats())
+                result["online"] = online[0]
+                result["mutation_enabled"] = library.accepting_mutations
+                result["pending_uploads"] = len(
+                    tuple(
+                        job
+                        for job in jobs
+                        if job.server_origin == settings.server_origin
+                        and job.owner_id == trusted_profile.owner_id
+                    )
+                )
+                result["upload_quarantined"] = quarantined
+                result["lifecycle"] = lifecycle[0].value
+                result["mounted"] = mounted[0]
+                result["upload_attention"] = quarantined + sum(
+                    job.state is UploadState.BLOCKED
+                    or job.error is UploadErrorCode.AMBIGUOUS_RESPONSE
+                    for job in jobs
+                )
+                if jobs and online[0] and not library.mutation_enabled:
+                    result["upload_attention"] += sum(
+                        job.state is not UploadState.BLOCKED for job in jobs
+                    )
+                if jobs and drain_failed[0]:
+                    result["upload_attention"] += sum(
+                        job.state is not UploadState.BLOCKED for job in jobs
+                    )
                 return result
 
             async def list_uploads(params: dict[str, Any]) -> dict[str, object]:
@@ -1437,7 +1659,7 @@ async def _run_claimed_service(profile: Profile, settings: Settings) -> None:
                     revision=job.revision,
                 )
                 try:
-                    upload_requests.send_nowait(True)
+                    upload_wake[0].send_nowait(True)
                 except trio.WouldBlock:
                     pass
                 return {"id": job_id, "scheduled": True}
@@ -1650,6 +1872,104 @@ async def _run_claimed_service(profile: Profile, settings: Settings) -> None:
                     raise RuntimeError("restore failed")
                 return {"restored": True, "scheduled": True}
 
+            async def disable(params: dict[str, Any]) -> dict[str, str]:
+                if params:
+                    raise ValueError("disable takes no parameters")
+                if lifecycle[0] is ProfileLifecycle.ENABLED:
+                    write_profile_lifecycle(profile, ProfileLifecycle.DRAINING)
+                    lifecycle[0] = ProfileLifecycle.DRAINING
+                    with trio.CancelScope(shield=True):
+                        library.stop_accepting_mutations()
+                        try:
+                            if filesystem is not None:
+                                await filesystem.stop_mutations()
+                        except Exception:
+                            fatal_errors.append(
+                                "mutation shutdown failed; service restarting"
+                            )
+                            raise
+                        finally:
+                            pyfuse3.terminate()
+                return {"lifecycle": lifecycle[0].value}
+
+            handlers = {
+                "status": status,
+                "refresh": refresh,
+                "evict": evict,
+                "describe": describe,
+                "pin": pin,
+                "restore": restore,
+                "uploads": list_uploads,
+                "retry-upload": retry_upload,
+                "cancel-upload": cancel_upload,
+                "disable": disable,
+            }
+
+            async def start_persistent_tasks(
+                nursery: trio.Nursery,
+                control_handlers: dict[str, Callable[..., Awaitable[Any]]],
+            ) -> None:
+                await nursery.start(
+                    serve_control,
+                    profile.runtime / "control.sock",
+                    control_handlers,
+                )
+                nursery.start_soon(
+                    _upload_worker,
+                    upload_queue,
+                    catalog,
+                    catalog_lock,
+                    library,
+                    read_client,
+                    settings,
+                    content_cache,
+                    uploads,
+                    online,
+                    on_uploaded,
+                    upload_finished,
+                    lifecycle,
+                )
+
+            async def drain_uploads(nursery: trio.Nursery) -> None:
+                library.stop_accepting_mutations()
+                for job in await _queue_call(upload_queue.list):
+                    if (
+                        job.state is not UploadState.BLOCKED
+                        and job.error is UploadErrorCode.AMBIGUOUS_RESPONSE
+                    ):
+                        await _block_upload(
+                            upload_queue,
+                            job.id,
+                            UploadErrorCode.AMBIGUOUS_RESPONSE,
+                        )
+                if not online[0]:
+                    await nursery.start(
+                        _drain_reconnect_worker,
+                        profile,
+                        settings,
+                        read_client,
+                        read_key,
+                        trusted_profile,
+                        library,
+                        content_cache,
+                        mutation_clients,
+                        online,
+                        upload_requests,
+                        drain_failed,
+                    )
+                elif await _queue_call(upload_queue.next_due) is not None:
+                    upload_requests.send_nowait(True)
+                while True:
+                    jobs = await _queue_call(upload_queue.list)
+                    quarantined = await trio.to_thread.run_sync(
+                        lambda: upload_queue.quarantined_count
+                    )
+                    if not jobs and quarantined == 0:
+                        write_profile_lifecycle(profile, ProfileLifecycle.DISABLED)
+                        lifecycle[0] = ProfileLifecycle.DISABLED
+                        return
+                    await trio.sleep(0.1)
+
             async with (
                 requests,
                 refreshes,
@@ -1659,137 +1979,140 @@ async def _run_claimed_service(profile: Profile, settings: Settings) -> None:
                 restores,
                 upload_requests,
                 uploads,
-                trio.open_nursery() as nursery,
+                trio.open_nursery() as service_nursery,
             ):
-                if online[0]:
-                    assert read_session is not None
-                    await nursery.start(
-                        _refresh_worker,
-                        catalog,
-                        read_client,
-                        read_session,
-                        trusted_profile,
-                        catalog_lock,
-                        content_cache,
-                        settings,
-                        mount_ready,
-                        refreshes,
-                        full_requested,
-                        fatal_errors,
-                        upload_queue,
-                    )
-                    try:
-                        _evict_to_limits(content_cache, settings)
-                    except Exception as error:
-                        LOGGER.warning("initial cache eviction failed: %s", error)
-                else:
-                    await nursery.start(
-                        _offline_worker,
-                        profile,
-                        catalog,
-                        library,
-                        read_client,
-                        read_key,
-                        trusted_profile,
-                        catalog_lock,
-                        content_cache,
-                        settings,
-                        mount_ready,
-                        refreshes,
-                        full_requested,
-                        fatal_errors,
-                        mutation_clients,
-                        online,
-                        pin_requests,
-                        pin_pending,
-                        upload_requests,
-                        upload_queue,
-                    )
-                try:
-                    current_mount = settings.mount_path.resolve(strict=False)
-                except OSError as error:
-                    raise ProfileError("could not resolve Profile mount path") from error
-                if current_mount != settings.mount_path:
-                    raise ProfileError("Profile mount path changed after it was claimed")
-                _check_mountpoint(settings.mount_path)
-                pyfuse3.init(
-                    filesystem,
-                    str(settings.mount_path),
-                    set(pyfuse3.default_options)
-                    | {f"fsname=immich-on-demand:{profile.id}", "auto_unmount"},
-                )
-                mount_ready.set()
-                try:
-                    await nursery.start(
-                        serve_control,
-                        profile.runtime / "control.sock",
+                if lifecycle[0] is ProfileLifecycle.DRAINING:
+                    await start_persistent_tasks(
+                        service_nursery,
                         {
-                            "status": status,
-                            "refresh": refresh,
-                            "evict": evict,
-                            "describe": describe,
-                            "pin": pin,
-                            "restore": restore,
-                            "uploads": list_uploads,
-                            "retry-upload": retry_upload,
-                            "cancel-upload": cancel_upload,
+                            name: handlers[name]
+                            for name in (
+                                "status",
+                                "uploads",
+                                "retry-upload",
+                                "cancel-upload",
+                                "disable",
+                            )
                         },
                     )
-                    nursery.start_soon(
-                        _pin_worker,
-                        catalog,
-                        content_cache,
-                        pins,
-                        pin_pending,
-                        pin_inflight,
-                    )
-                    nursery.start_soon(
-                        _restore_worker,
-                        library,
-                        restores,
-                        restore_pending,
-                        restore_jobs,
-                        requests,
-                        on_uploaded,
-                    )
-                    nursery.start_soon(
-                        _upload_worker,
-                        upload_queue,
-                        catalog,
-                        catalog_lock,
-                        library,
-                        read_client,
-                        settings,
-                        content_cache,
-                        uploads,
-                        online,
-                        on_uploaded,
-                        upload_finished,
-                    )
-                    nursery.start_soon(
-                        _periodic_refresh,
-                        requests,
-                        settings.refresh_seconds,
-                        False,
-                        full_requested,
-                        online,
-                    )
-                    nursery.start_soon(
-                        _periodic_refresh,
-                        requests,
-                        FULL_REFRESH_SECONDS,
-                        True,
-                        full_requested,
-                        online,
-                    )
-                    if not online[0]:
-                        nursery.start_soon(_offline_retries, requests, online)
-                    await pyfuse3.main()
-                finally:
+                    await drain_uploads(service_nursery)
+                    service_nursery.cancel_scope.cancel()
+                    return
+
+                async with trio.open_nursery() as mount_nursery:
+                    if online[0]:
+                        assert read_session is not None
+                        await mount_nursery.start(
+                            _refresh_worker,
+                            catalog,
+                            read_client,
+                            read_session,
+                            trusted_profile,
+                            catalog_lock,
+                            content_cache,
+                            settings,
+                            mount_ready,
+                            refreshes,
+                            full_requested,
+                            fatal_errors,
+                            upload_queue,
+                        )
+                        try:
+                            _evict_to_limits(content_cache, settings)
+                        except Exception as error:
+                            LOGGER.warning("initial cache eviction failed: %s", error)
+                    else:
+                        await mount_nursery.start(
+                            _offline_worker,
+                            profile,
+                            catalog,
+                            library,
+                            read_client,
+                            read_key,
+                            trusted_profile,
+                            catalog_lock,
+                            content_cache,
+                            settings,
+                            mount_ready,
+                            refreshes,
+                            full_requested,
+                            fatal_errors,
+                            mutation_clients,
+                            online,
+                            pin_requests,
+                            pin_pending,
+                            upload_requests,
+                            upload_queue,
+                        )
                     try:
-                        pyfuse3.close(unmount=True)
+                        current_mount = settings.mount_path.resolve(strict=False)
+                    except OSError as error:
+                        raise ProfileError("could not resolve Profile mount path") from error
+                    if current_mount != settings.mount_path:
+                        raise ProfileError("Profile mount path changed after it was claimed")
+                    _check_mountpoint(settings.mount_path)
+                    pyfuse3.init(
+                        filesystem,
+                        str(settings.mount_path),
+                        set(pyfuse3.default_options)
+                        | {f"fsname=immich-on-demand:{profile.id}", "auto_unmount"},
+                    )
+                    mounted[0] = True
+                    mount_ready.set()
+                    try:
+                        await mount_nursery.start(
+                            _nautilus_star_worker,
+                            NautilusStars(settings.mount_path),
+                            catalog,
+                            library,
+                            settings.mount_path,
+                        )
+                        await start_persistent_tasks(service_nursery, handlers)
+                        mount_nursery.start_soon(
+                            _pin_worker,
+                            catalog,
+                            content_cache,
+                            pins,
+                            pin_pending,
+                            pin_inflight,
+                        )
+                        mount_nursery.start_soon(
+                            _restore_worker,
+                            library,
+                            restores,
+                            restore_pending,
+                            restore_jobs,
+                            requests,
+                            on_uploaded,
+                        )
+                        mount_nursery.start_soon(
+                            _periodic_refresh,
+                            requests,
+                            settings.refresh_seconds,
+                            False,
+                            full_requested,
+                            online,
+                        )
+                        mount_nursery.start_soon(
+                            _periodic_refresh,
+                            requests,
+                            FULL_REFRESH_SECONDS,
+                            True,
+                            full_requested,
+                            online,
+                        )
+                        if not online[0]:
+                            mount_nursery.start_soon(_offline_retries, requests, online)
+                        await pyfuse3.main()
                     finally:
-                        nursery.cancel_scope.cancel()
+                        try:
+                            pyfuse3.close(unmount=True)
+                        finally:
+                            mounted[0] = False
+                            mount_nursery.cancel_scope.cancel()
+                if not fatal_errors and lifecycle[0] is ProfileLifecycle.DRAINING:
+                    await drain_uploads(service_nursery)
+                service_nursery.cancel_scope.cancel()
             if fatal_errors:
                 raise RuntimeError(fatal_errors[0])
     finally:

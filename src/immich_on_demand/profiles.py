@@ -4,13 +4,16 @@ from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass, replace
 import errno
+from enum import StrEnum
 import fcntl
 import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING, Callable, Iterator
+from uuid import UUID
 
 if TYPE_CHECKING:
     from .settings import Settings
@@ -19,6 +22,7 @@ APP_ID = "immich-on-demand"
 _PROFILE_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?")
 _UNIX_SOCKET_PATH_BYTES = 108
 _RENAME_NOREPLACE = 1
+_REMOVING = ".removing"
 _RENAMEAT2 = ctypes.CDLL(None, use_errno=True).renameat2
 _RENAMEAT2.argtypes = (
     ctypes.c_int,
@@ -36,6 +40,12 @@ class ProfileError(RuntimeError):
 
 class ProfileBusyError(ProfileError):
     exit_status = 75
+
+
+class ProfileLifecycle(StrEnum):
+    ENABLED = "enabled"
+    DRAINING = "draining"
+    DISABLED = "disabled"
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,13 +277,22 @@ def _validate_mount_separation(profile: Profile, mount_path: Path | None) -> Non
 
 
 def _prepare_config_scaffold(profile: Profile) -> None:
+    removing = False
     if os.path.lexists(profile.config):
         _require_private_directory(profile.config.parent.parent)
         _require_private_directory(profile.config.parent)
         _require_private_directory(profile.config)
+        if _removal_in_progress(profile) and _has_strict_config(profile.config):
+            raise ProfileError(f"Profile {profile.id} removal is in progress")
         if _has_strict_config(profile.config):
             return
-        if next(profile.config.iterdir(), None) is not None:
+        entries = tuple(profile.config.iterdir())
+        removing = (
+            len(entries) == 1
+            and entries[0].name == _REMOVING
+            and _removal_in_progress(profile)
+        )
+        if entries and not removing:
             raise ProfileError(f"Profile {profile.id} has config residue")
 
     for root in (profile.state, profile.data, profile.cache):
@@ -288,6 +307,13 @@ def _prepare_config_scaffold(profile: Profile) -> None:
         raise ProfileError("could not inspect Profile API keys") from error
     if has_keys:
         raise ProfileError(f"Profile {profile.id} has an API key without config")
+    if removing:
+        directory = _open_private_directory(profile.config)
+        try:
+            os.unlink(_REMOVING, dir_fd=directory)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     if not os.path.lexists(profile.config):
         _ensure_profile_tree(profile.config, final=True)
 
@@ -362,6 +388,111 @@ def _strict_entry_at(
     if not _valid_entry(metadata, kind):
         raise ProfileError(f"unsafe {operation} entry: {path}")
     return metadata
+
+
+def _removal_in_progress(profile: Profile) -> bool:
+    if not os.path.lexists(profile.config):
+        return False
+    directory = _open_private_directory(profile.config)
+    try:
+        metadata = _strict_entry_at(
+            directory,
+            profile.config / _REMOVING,
+            "file",
+            "Profile removal",
+        )
+        if metadata is None:
+            return False
+        if metadata.st_size != 0:
+            raise ProfileError("invalid Profile removal marker")
+        return True
+    finally:
+        os.close(directory)
+
+
+def read_profile_lifecycle(profile: Profile) -> ProfileLifecycle:
+    profile = _checked_profile(profile)
+    if _removal_in_progress(profile):
+        return ProfileLifecycle.DISABLED
+    if not os.path.lexists(profile.state):
+        return ProfileLifecycle.ENABLED
+    directory = _open_private_directory(profile.state)
+    descriptor = -1
+    try:
+        path = profile.state / "lifecycle"
+        if _strict_entry_at(directory, path, "file", "Profile lifecycle") is None:
+            return ProfileLifecycle.ENABLED
+        descriptor = os.open(
+            path.name,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            dir_fd=directory,
+        )
+        if not _valid_entry(os.fstat(descriptor), "file"):
+            raise ProfileError("invalid Profile lifecycle")
+        value = os.read(descriptor, 32)
+        if os.read(descriptor, 1):
+            raise ProfileError("invalid Profile lifecycle")
+        try:
+            return ProfileLifecycle(value.decode("ascii").removesuffix("\n"))
+        except (UnicodeDecodeError, ValueError):
+            raise ProfileError("invalid Profile lifecycle") from None
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        os.close(directory)
+
+
+def write_profile_lifecycle(
+    profile: Profile, lifecycle: ProfileLifecycle
+) -> None:
+    profile = _checked_profile(profile)
+    if not isinstance(lifecycle, ProfileLifecycle):
+        raise ValueError("expected a Profile lifecycle")
+    _ensure_profile_tree(profile.state, final=True)
+    directory = _open_private_directory(profile.state)
+    temporary = ""
+    descriptor = -1
+    try:
+        path = profile.state / "lifecycle"
+        _strict_entry_at(directory, path, "file", "Profile lifecycle")
+        while True:
+            temporary = f".lifecycle.{secrets.token_hex(8)}"
+            try:
+                descriptor = os.open(
+                    temporary,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | os.O_CLOEXEC
+                    | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=directory,
+                )
+                break
+            except FileExistsError:
+                continue
+        with os.fdopen(descriptor, "w", encoding="ascii") as stream:
+            descriptor = -1
+            stream.write(f"{lifecycle.value}\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(
+            temporary,
+            path.name,
+            src_dir_fd=directory,
+            dst_dir_fd=directory,
+        )
+        temporary = ""
+        os.fsync(directory)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if temporary:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+        os.close(directory)
 
 
 def _same_entry(first: os.stat_result, second: os.stat_result) -> bool:
@@ -702,6 +833,262 @@ def retire_profile(profile: Profile) -> None:
     finally:
         if directory is not None:
             os.close(directory)
+        for descriptor in reversed(mount_locks):
+            _release(descriptor)
+        _release(service_lock)
+        _release(global_lock)
+
+
+def _remove_open_root(path: Path, descriptor: int) -> None:
+    parent = _open_private_directory(path.parent)
+    try:
+        current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        opened = os.fstat(descriptor)
+        if current.st_dev != opened.st_dev or current.st_ino != opened.st_ino:
+            raise ProfileError(f"Profile directory changed: {path}")
+        os.rmdir(path.name, dir_fd=parent)
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
+def _mounted_paths() -> frozenset[Path]:
+    try:
+        lines = Path("/proc/self/mountinfo").read_bytes().splitlines()
+    except OSError as error:
+        raise ProfileError("could not inspect mounted paths") from error
+    result: set[Path] = set()
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 5:
+            raise ProfileError("could not inspect mounted paths")
+        value = re.sub(
+            rb"\\([0-7]{3})",
+            lambda match: bytes((int(match.group(1), 8),)),
+            fields[4],
+        )
+        result.add(Path(os.fsdecode(value)))
+    return frozenset(result)
+
+
+def _mark_removing(directory: int) -> None:
+    metadata = _strict_entry_at(
+        directory,
+        Path(_REMOVING),
+        "file",
+        "Profile removal",
+    )
+    if metadata is not None:
+        if metadata.st_size != 0:
+            raise ProfileError("invalid Profile removal marker")
+        return
+    descriptor = os.open(
+        _REMOVING,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=directory,
+    )
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.fsync(directory)
+
+
+def purge_profile(
+    profile: Profile,
+    *,
+    before_commit: Callable[[], None] | None = None,
+) -> None:
+    profile = _checked_profile(profile)
+    application, runtime = _prepare_runtime(profile)
+    global_lock = _acquire_lock(
+        application / "profiles.lock",
+        fcntl.LOCK_EX,
+        ProfileBusyError,
+        "Profile management is busy",
+    )
+    service_lock: int | None = None
+    mount_locks: list[int] = []
+    opened: dict[Path, int] = {}
+    try:
+        service_lock = _acquire_lock(
+            runtime / "service.lock",
+            fcntl.LOCK_EX,
+            ProfileError,
+            f"Profile {profile.id} is already claimed",
+        )
+        if os.path.lexists(_legacy_config(profile)):
+            raise ProfileError("legacy config must migrate to Profile default first")
+
+        from .settings import delete_profile_api_keys, load
+
+        config = profile.config / "config.json"
+        try:
+            settings = load(config)
+        except Exception as error:
+            raise ProfileError(f"could not load Profile {profile.id} config") from error
+        if read_profile_lifecycle(profile) is not ProfileLifecycle.DISABLED:
+            raise ProfileError(f"Profile {profile.id} must be Disabled before removal")
+        mount = _resolved_mount(settings)
+        _validate_mount_separation(profile, mount)
+        mount_locks = _acquire_mount_locks(application, mount)
+        if _resolved_mount(settings) != mount:
+            raise ProfileError("Profile mount path changed while it was claimed")
+        mounted_paths = _mounted_paths()
+        if os.path.ismount(mount) or mount in mounted_paths:
+            raise ProfileError(f"Profile {profile.id} mount is still mounted")
+
+        for root in (
+            profile.config,
+            profile.state,
+            profile.data,
+            profile.cache,
+            profile.runtime,
+        ):
+            if os.path.lexists(root):
+                opened[root] = _open_private_directory(root)
+
+        originals = profile.cache / "originals"
+        uploads = profile.data / "uploads"
+        for root in (*opened, originals, uploads):
+            if os.path.lexists(root) and (
+                os.path.ismount(root)
+                or any(
+                    mounted == root or root in mounted.parents
+                    for mounted in mounted_paths
+                )
+            ):
+                raise ProfileError(f"Profile {profile.id} contains a mounted path")
+
+        allowed_config = re.compile(
+            rf"(?:config\.json|\.config\.json\.[0-9a-f]{{16}}|{re.escape(_REMOVING)})"
+        )
+        for name in os.listdir(opened[profile.config]):
+            if allowed_config.fullmatch(name) is None:
+                raise ProfileError(f"Profile {profile.id} has unknown config state")
+            if not _valid_entry(
+                os.stat(name, dir_fd=opened[profile.config], follow_symlinks=False),
+                "file",
+            ):
+                raise ProfileError(f"Profile {profile.id} config state is unsafe")
+
+        state_names = {
+            "lifecycle",
+            "catalog.db",
+            "catalog.db-wal",
+            "catalog.db-shm",
+            "catalog.db-journal",
+        }
+        for name in (
+            os.listdir(opened[profile.state]) if profile.state in opened else ()
+        ):
+            if (
+                name not in state_names
+                and re.fullmatch(r"\.lifecycle\.[0-9a-f]{16}", name) is None
+            ) or not _valid_entry(
+                os.stat(name, dir_fd=opened[profile.state], follow_symlinks=False),
+                "file",
+            ):
+                raise ProfileError(f"Profile {profile.id} state is unsafe")
+
+        data_entries = os.listdir(opened[profile.data]) if profile.data in opened else []
+        if any(name != "uploads" for name in data_entries):
+            raise ProfileError(f"Profile {profile.id} has unknown Upload state")
+        if os.path.lexists(uploads):
+            upload_descriptor = _open_private_directory(uploads)
+            opened[uploads] = upload_descriptor
+            from .uploads import UploadQueue
+
+            with UploadQueue(uploads) as queue:
+                if queue.list() or queue.quarantined_count:
+                    raise ProfileError("Profile Upload queue is not empty")
+            if os.listdir(upload_descriptor):
+                raise ProfileError("Profile Upload queue is not empty")
+
+        cache_entries = os.listdir(opened[profile.cache]) if profile.cache in opened else []
+        if any(name != "originals" for name in cache_entries):
+            raise ProfileError(f"Profile {profile.id} has unknown cache state")
+        if os.path.lexists(originals):
+            original_descriptor = _open_private_directory(originals)
+            opened[originals] = original_descriptor
+            for name in os.listdir(original_descriptor):
+                parts = name.split(".", 2)
+                try:
+                    asset_id = parts[1] if len(parts) == 3 and not parts[0] and parts[2] else name
+                    canonical = str(UUID(asset_id))
+                except ValueError:
+                    raise ProfileError(f"Profile {profile.id} has unknown cached data") from None
+                if canonical != asset_id:
+                    raise ProfileError(f"Profile {profile.id} has unknown cached data")
+                metadata = os.stat(
+                    name, dir_fd=original_descriptor, follow_symlinks=False
+                )
+                if not _valid_entry(metadata, "file"):
+                    raise ProfileError(f"Profile {profile.id} cache state is unsafe")
+
+        runtime_entries = os.listdir(opened[profile.runtime])
+        if any(name not in {"service.lock", "control.sock"} for name in runtime_entries):
+            raise ProfileError(f"Profile {profile.id} has unknown runtime state")
+        for name in runtime_entries:
+            metadata = os.stat(
+                name, dir_fd=opened[profile.runtime], follow_symlinks=False
+            )
+            if name == "service.lock":
+                if not _valid_entry(metadata, "file"):
+                    raise ProfileError(f"Profile {profile.id} runtime state is unsafe")
+            elif not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.getuid():
+                raise ProfileError(f"Profile {profile.id} runtime state is unsafe")
+
+        from .thumbnails import remove_thumbnail_records
+
+        _mark_removing(opened[profile.config])
+        remove_thumbnail_records(mount)
+        delete_profile_api_keys(profile.id)
+
+        for child in (originals, uploads):
+            descriptor = opened.get(child)
+            if descriptor is None:
+                continue
+            for name in os.listdir(descriptor):
+                os.unlink(name, dir_fd=descriptor)
+            os.fsync(descriptor)
+            _remove_open_root(child, descriptor)
+
+        for root in (profile.state, profile.data, profile.cache, profile.runtime):
+            descriptor = opened.get(root)
+            if descriptor is None:
+                continue
+            for name in os.listdir(descriptor):
+                os.unlink(name, dir_fd=descriptor)
+            os.fsync(descriptor)
+            _remove_open_root(root, descriptor)
+
+        leaf_lock = _mount_lock_path(application / "mounts", mount)
+        try:
+            info = leaf_lock.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not _valid_entry(info, "file"):
+                raise ProfileError("Profile mount lock is unsafe")
+            leaf_lock.unlink()
+
+        config_descriptor = opened[profile.config]
+        for name in os.listdir(config_descriptor):
+            if name.startswith(".config.json."):
+                os.unlink(name, dir_fd=config_descriptor)
+        os.fsync(config_descriptor)
+        if before_commit is not None:
+            before_commit()
+        os.unlink("config.json", dir_fd=config_descriptor)
+        os.fsync(config_descriptor)
+        os.unlink(_REMOVING, dir_fd=config_descriptor)
+        os.fsync(config_descriptor)
+        _remove_open_root(profile.config, config_descriptor)
+    finally:
+        for descriptor in opened.values():
+            os.close(descriptor)
         for descriptor in reversed(mount_locks):
             _release(descriptor)
         _release(service_lock)

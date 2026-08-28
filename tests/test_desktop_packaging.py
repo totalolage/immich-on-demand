@@ -17,8 +17,10 @@ DESKTOP_FILE = ROOT / "packaging" / "net.kalny.ImmichOnDemand.desktop"
 ICON_DIRECTORY = ROOT / "packaging" / "icons"
 ICON_NAMES = {
     "immich-on-demand",
+    "immich-on-demand-attention",
     "immich-on-demand-busy",
     "immich-on-demand-cached",
+    "immich-on-demand-offline",
     "immich-on-demand-pinned",
     "immich-on-demand-recoverable",
 }
@@ -32,8 +34,10 @@ def _load_desktop_module():
     repository.Gio = types.SimpleNamespace(
         ApplicationFlags=types.SimpleNamespace(HANDLES_COMMAND_LINE=1)
     )
+    repository.Gdk = types.SimpleNamespace()
     repository.GLib = types.SimpleNamespace()
     repository.Gtk = types.SimpleNamespace()
+    repository.Pango = types.SimpleNamespace()
     gi.repository = repository
     sys.modules.pop("immich_on_demand.desktop_app", None)
     with mock.patch.dict(sys.modules, {"gi": gi, "gi.repository": repository}):

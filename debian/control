@@ -42,7 +42,8 @@ Depends:
  python3-pyfuse3 (<< 4),
  python3-secretstorage (<< 4),
  python3-trio (<< 1),
- systemd (>= 249)
+ systemd (>= 249),
+ tinysparql (>= 3.11)
 Description: expose an Immich library as a filesystem
  Immich On-Demand presents one user's Immich assets through a local FUSE
  filesystem. It includes a GTK settings application, Nautilus integration,

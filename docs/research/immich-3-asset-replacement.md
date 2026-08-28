@@ -47,7 +47,7 @@ Preserve the user-facing organization that has a narrow, replay-safe contract:
 
 The copy implementation performs album insertion, shared-link insertion, stack changes, a favorite update, and sidecar file work as separate calls. It does not copy tags despite the controller description. With only `albums: true`, album insertion uses conflict-ignore behavior and is safe to replay after a lost `204`. [[copy implementation](https://github.com/immich-app/immich/blob/v3.0.3/server/src/services/asset.service.ts#L183-L226)] [[album copy query](https://github.com/immich-app/immich/blob/v3.0.3/server/src/repositories/album.repository.ts#L458-L469)]
 
-The replacement mutation key needs the exact core read scopes plus `asset.upload`, `asset.copy`, and `asset.delete`. `asset.copy` and `asset.delete` both require ownership of every supplied asset ID. Shared, partner, and foreign assets cannot pass those checks. [[permission names](https://github.com/immich-app/immich/blob/v3.0.3/server/src/enum.ts#L121-L131)] [[ownership rules](https://github.com/immich-app/immich/blob/v3.0.3/server/src/utils/access.ts#L143-L153)]
+The replacement mutation key needs the exact core read scopes plus `asset.upload`, `asset.update`, `asset.copy`, and `asset.delete`. `asset.update` supports Favorite changes; `asset.copy` and `asset.delete` both require ownership of every supplied asset ID. Shared, partner, and foreign assets cannot pass those checks. [[permission names](https://github.com/immich-app/immich/blob/v3.0.3/server/src/enum.ts#L121-L131)] [[ownership rules](https://github.com/immich-app/immich/blob/v3.0.3/server/src/utils/access.ts#L143-L153)]
 
 ## Durable replacement transaction
 
@@ -84,7 +84,7 @@ Immich exposes no conditional delete, entity tag, or atomic copy-and-trash route
 
 ## FUSE and Nautilus contract
 
-Allow replacement only through the `All` View. Return `EROFS` for writes through Album, People, Favorites, or by Date aliases.
+Allow replacement only through the `All` View. Return `EROFS` for writes through Album or People aliases.
 
 Support the path-aware save form: `create` plus writes and `rename` over an existing All entry converts the source upload job into a replacement job. Serialize rename with upload-attempt admission. The worker defers a newly sealed ordinary upload for one second to cover close-then-rename saves. A rename that arrives after admission returns `EBUSY`; an explicit publish syscall is deferred until Reference-system applications need a longer window. A replacement retry with a recorded candidate keeps that candidate instead of uploading again. Direct `open`, `setattr`, or `ftruncate` of an existing asset remains `EROFS`: POSIX hardlinks share one inode and one mode, while pyfuse3 supplies only that shared inode at the open boundary, so it cannot distinguish All from a derived View without abandoning hardlink semantics.
 
