@@ -55,13 +55,33 @@ class _IdleQueue:
         callback(*args)
 
 
+class _RegisterVirtual:
+    def __get__(self, _instance, _owner):
+        return self
+
+    def __call__(self, application, connection, object_path):
+        application.dbus_calls.append(("register", connection, object_path))
+        return True
+
+
+class _UnregisterVirtual:
+    def __get__(self, _instance, _owner):
+        return self
+
+    def __call__(self, application, connection, object_path):
+        application.dbus_calls.append(("unregister", connection, object_path))
+
+
 class _Application:
     run_calls: list[list[str]] = []
+    do_dbus_register = _RegisterVirtual()
+    do_dbus_unregister = _UnregisterVirtual()
 
     def __init__(self, **properties) -> None:
         self.properties = properties
         self.held = False
         self.actions: list[object] = []
+        self.dbus_calls: list[tuple[object, ...]] = []
 
     def do_startup(self) -> None:
         pass
@@ -304,6 +324,7 @@ def _load_desktop_app():
         HeaderBar=_Container,
     )
     repository.Gio = types.SimpleNamespace(
+        Application=_Application,
         ApplicationFlags=types.SimpleNamespace(HANDLES_COMMAND_LINE=1),
         SimpleAction=_SimpleAction,
     )
@@ -409,6 +430,33 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertIsNone(application._controller_window)
         self.assertEqual(application._controller_poll, 9)
         application.do_shutdown()
+
+    def test_dbus_virtuals_call_the_unbound_gi_base_with_self(self) -> None:
+        module, _idle = _load_desktop_app()
+        application = module.DesktopApplication()
+        connection = object()
+        icon = mock.Mock()
+
+        with mock.patch(
+            "immich_on_demand.status_icon.StatusIcon", return_value=icon
+        ) as status_icon:
+            self.assertTrue(application.do_dbus_register(connection, "/application"))
+            application.do_dbus_unregister(connection, "/application")
+
+        self.assertEqual(
+            application.dbus_calls,
+            [
+                ("register", connection, "/application"),
+                ("unregister", connection, "/application"),
+            ],
+        )
+        status_icon.assert_called_once_with(
+            connection,
+            application.do_activate,
+            application._open_add,
+            application.quit,
+        )
+        icon.close.assert_called_once_with()
 
     def test_controller_renders_path_url_state_and_actions_for_each_profile(self) -> None:
         module, idle = _load_desktop_app()

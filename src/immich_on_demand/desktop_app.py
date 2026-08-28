@@ -432,7 +432,7 @@ class DesktopApplication(Adw.Application):
         )
 
     def do_dbus_register(self, connection, object_path) -> bool:
-        if not super().do_dbus_register(connection, object_path):
+        if not Gio.Application.do_dbus_register(self, connection, object_path):
             return False
         from .status_icon import StatusIcon
 
@@ -448,7 +448,7 @@ class DesktopApplication(Adw.Application):
         if self._status_icon is not None:
             self._status_icon.close()
             self._status_icon = None
-        super().do_dbus_unregister(connection, object_path)
+        Gio.Application.do_dbus_unregister(self, connection, object_path)
 
     def do_activate(self) -> None:
         if self._window is None:
