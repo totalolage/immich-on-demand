@@ -153,8 +153,7 @@ def _place_controller_on_niri(x: int, y: int) -> bool:
             (
                 window
                 for window in windows["Windows"]
-                if window.get("pid") == os.getpid()
-                and window.get("app_id") == _APPLICATION_ID
+                if window.get("app_id") == _APPLICATION_ID
                 and window.get("title") == _CONTROLLER_TITLE
             ),
             None,
@@ -167,6 +166,7 @@ def _place_controller_on_niri(x: int, y: int) -> bool:
             (
                 (name, output.get("logical"))
                 for name, output in outputs["Outputs"].items()
+                if (x, y) != (0, 0)
                 if output.get("logical") is not None
                 and output["logical"]["x"] <= x
                 < output["logical"]["x"] + output["logical"]["width"]
@@ -176,7 +176,13 @@ def _place_controller_on_niri(x: int, y: int) -> bool:
             (None, None),
         )
         if output_name is None or logical is None:
-            return True
+            focused = _niri_request("FocusedOutput")["FocusedOutput"]
+            if focused is None or focused.get("logical") is None:
+                return True
+            output_name = focused["name"]
+            logical = focused["logical"]
+            x = logical["x"] + logical["width"]
+            y = logical["y"]
 
         local_x = x - logical["x"]
         local_y = y - logical["y"]

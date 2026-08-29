@@ -567,7 +567,6 @@ class DesktopApplicationTests(unittest.TestCase):
             "Handled",
         ]
         with (
-            mock.patch.object(module.os, "getpid", return_value=1234),
             mock.patch.dict(module.os.environ, {"NIRI_SOCKET": "/run/user/1/niri"}),
             mock.patch.object(module, "_niri_request", side_effect=responses) as request,
             mock.patch.object(module, "profiles", return_value=()),
@@ -599,6 +598,60 @@ class DesktopApplicationTests(unittest.TestCase):
             ],
         )
         application.do_shutdown()
+
+    def test_status_icon_uses_the_focused_output_when_coordinates_are_missing(self) -> None:
+        module, _idle = _load_desktop_app()
+        output = {
+            "name": "eDP-1",
+            "logical": {
+                "x": 0,
+                "y": 0,
+                "width": 1920,
+                "height": 1080,
+            },
+        }
+        responses = [
+            {
+                "Windows": [
+                    {
+                        "id": 41,
+                        "title": "Libraries",
+                        "app_id": "net.kalny.ImmichOnDemand",
+                        "pid": None,
+                    }
+                ]
+            },
+            {"Outputs": {"eDP-1": output}},
+            {"FocusedOutput": output},
+            "Handled",
+            "Handled",
+            "Handled",
+        ]
+        with (
+            mock.patch.dict(module.os.environ, {"NIRI_SOCKET": "/run/user/1/niri"}),
+            mock.patch.object(module, "_niri_request", side_effect=responses) as request,
+        ):
+            self.assertTrue(module._place_controller_on_niri(0, 0))
+
+        self.assertEqual(
+            [call.args[0] for call in request.call_args_list],
+            [
+                "Windows",
+                "Outputs",
+                "FocusedOutput",
+                {"Action": {"MoveWindowToMonitor": {"id": 41, "output": "eDP-1"}}},
+                {"Action": {"MoveWindowToFloating": {"id": 41}}},
+                {
+                    "Action": {
+                        "MoveFloatingWindow": {
+                            "id": 41,
+                            "x": {"SetFixed": 1392.0},
+                            "y": {"SetFixed": 24.0},
+                        }
+                    }
+                },
+            ],
+        )
 
     def test_status_controller_is_undecorated_and_closes_on_focus_loss(self) -> None:
         module, idle = _load_desktop_app()
