@@ -42,6 +42,7 @@ _CONTROLLER_TITLE = "Libraries"
 _CONTROLLER_WIDTH = 520
 _CONTROLLER_EDGE_GAP = 8
 _CONTROLLER_BELOW_ICON = 24
+_NIRI_REVEAL_DELAY_MS = 400
 _NIRI_REPLY_LIMIT = 1 << 20
 _PIN_POLL_SECONDS = 0.5
 _ACTION_WAIT_SECONDS = 300
@@ -92,6 +93,12 @@ _CONTROLLER_CSS = """
 def _css(widget, *classes: str) -> None:
     if hasattr(widget, "set_css_classes"):
         widget.set_css_classes(list(classes))
+
+
+def _icon_button(icon_name: str, label: str):
+    button = Gtk.Button(icon_name=icon_name, tooltip_text=label)
+    button.update_property([Gtk.AccessibleProperty.LABEL], [label])
+    return button
 
 
 def _parse_action(arguments: list[str]) -> tuple[str | None, str | None]:
@@ -573,6 +580,9 @@ class DesktopApplication(Adw.Application):
         self._controller_was_active = False
         self._controller_window.set_decorated(not from_status_icon)
         self._controller_header.set_visible(not from_status_icon)
+        self._controller_window.set_opacity(
+            0 if from_status_icon and "NIRI_SOCKET" in os.environ else 1
+        )
         self._controller_window.present()
         if self._controller_focus is not None:
             self._controller_focus.grab_focus()
@@ -590,9 +600,15 @@ class DesktopApplication(Adw.Application):
         x, y, attempt = self._controller_anchor
         if _place_controller_on_niri(x, y) or attempt == 9:
             self._controller_anchor = None
+            if "NIRI_SOCKET" in os.environ:
+                GLib.timeout_add(_NIRI_REVEAL_DELAY_MS, self._reveal_controller)
             return False
         self._controller_anchor = (x, y, attempt + 1)
         return True
+
+    def _reveal_controller(self) -> bool:
+        self._controller_window.set_opacity(1)
+        return False
 
     def do_command_line(self, command_line) -> int:
         arguments = list(command_line.get_arguments())[1:]
@@ -673,6 +689,7 @@ class DesktopApplication(Adw.Application):
         content = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
             spacing=12,
+            margin_top=12,
             margin_bottom=16,
             margin_start=16,
             margin_end=16,
@@ -682,6 +699,13 @@ class DesktopApplication(Adw.Application):
         content.append(self._controller_header)
         self._controller_stack = Gtk.Stack()
         overview = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        toolbar.append(Gtk.Box(hexpand=True))
+        add = _icon_button("list-add-symbolic", "Add Library")
+        _css(add, "flat", "circular")
+        add.connect("clicked", self._begin_add)
+        toolbar.append(add)
+        overview.append(toolbar)
         self._controller_list = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
             spacing=8,
@@ -697,10 +721,6 @@ class DesktopApplication(Adw.Application):
         self._controller_message = Gtk.Label(label="Loading Profiles…", xalign=0)
         _css(self._controller_message, "dim-label")
         overview.append(self._controller_message)
-        add = Gtk.Button(label="Add Library")
-        _css(add, "suggested-action")
-        add.connect("clicked", self._begin_add)
-        overview.append(add)
         self._controller_stack.add_named(overview, "libraries")
         content.append(self._controller_stack)
         self._controller_add = add
@@ -852,14 +872,36 @@ class DesktopApplication(Adw.Application):
         row.append(state)
         action = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         primary = None
+        power_label = f"Power unavailable for {view.profile.id}"
+        power_color = "dim-label"
         if view.state is ProfileState.DISABLED:
-            enable = Gtk.Button(label="Enable")
-            enable.connect(
+            power_label = f"Enable {view.profile.id}"
+            power_color = "error"
+        elif view.state in {ProfileState.MOUNTED, ProfileState.OFFLINE}:
+            power_label = f"Disable {view.profile.id}"
+            power_color = "success"
+        elif view.state is ProfileState.ENABLING:
+            power_label = f"Disable {view.profile.id}"
+        power = _icon_button("system-shutdown-symbolic", power_label)
+        _css(power, "flat", "circular", power_color)
+        if view.state is ProfileState.DISABLED:
+            power.connect(
                 "clicked", lambda _button, selected=view.profile: self._enable(selected)
             )
-            action.append(enable)
-            primary = enable
-        elif view.state is ProfileState.FAILED and view.retryable:
+            primary = power
+        elif view.state in {
+            ProfileState.MOUNTED,
+            ProfileState.OFFLINE,
+            ProfileState.ENABLING,
+        }:
+            power.connect(
+                "clicked", lambda _button, selected=view.profile: self._disable(selected)
+            )
+            primary = power
+        else:
+            power.set_sensitive(False)
+        action.append(power)
+        if view.state is ProfileState.FAILED and view.retryable:
             retry = Gtk.Button(label="Retry")
             retry.connect(
                 "clicked",
@@ -869,17 +911,6 @@ class DesktopApplication(Adw.Application):
             )
             action.append(retry)
             primary = retry
-        elif view.state in {
-            ProfileState.MOUNTED,
-            ProfileState.OFFLINE,
-            ProfileState.ENABLING,
-        }:
-            disable = Gtk.Button(label="Disable")
-            disable.connect(
-                "clicked", lambda _button, selected=view.profile: self._disable(selected)
-            )
-            action.append(disable)
-            primary = disable
         if view.state is ProfileState.DISABLED:
             remove = Gtk.Button(label="Remove")
             _css(remove, "destructive-action")
@@ -901,7 +932,10 @@ class DesktopApplication(Adw.Application):
             action.append(uploads)
             if primary is None:
                 primary = uploads
-        settings_button = Gtk.Button(label="Settings")
+        settings_button = _icon_button(
+            "preferences-system-symbolic", f"Settings for {view.profile.id}"
+        )
+        _css(settings_button, "flat", "circular")
         settings_button.connect(
             "clicked", lambda _button, selected=view.profile: self._open_settings(selected)
         )
@@ -936,8 +970,11 @@ class DesktopApplication(Adw.Application):
         )
 
     def _open_settings(self, profile: Profile) -> None:
+        if self._window is None:
+            self._build_window()
         if not self._choose_profile(profile):
-            self._controller_message.set_text("Profile is not available.")
+            if self._controller_message is not None:
+                self._controller_message.set_text("Profile is not available.")
             return
         self._window.present()
 

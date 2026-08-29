@@ -129,6 +129,7 @@ class _ApplicationWindow:
         self.hide_on_close = False
         self.resizable = True
         self.decorated = True
+        self.opacity = 1.0
         self.active = False
         self.callbacks = {}
 
@@ -154,6 +155,9 @@ class _ApplicationWindow:
 
     def set_decorated(self, value: bool) -> None:
         self.decorated = value
+
+    def set_opacity(self, value: float) -> None:
+        self.opacity = value
 
     def is_active(self) -> bool:
         return self.active
@@ -280,6 +284,7 @@ class _Button:
         self._callback = None
         self.sensitive = True
         self.focus_count = 0
+        self.css_classes: list[str] = []
 
     def connect(self, signal: str, callback) -> None:
         if signal != "clicked":
@@ -293,6 +298,12 @@ class _Button:
 
     def set_sensitive(self, sensitive: bool) -> None:
         self.sensitive = sensitive
+
+    def set_css_classes(self, classes: list[str]) -> None:
+        self.css_classes = classes
+
+    def update_property(self, properties, values) -> None:
+        self.properties[properties[0]] = values[0]
 
     def grab_focus(self) -> None:
         self.focus_count += 1
@@ -398,6 +409,7 @@ def _load_desktop_app():
         Display=types.SimpleNamespace(get_default=lambda: object())
     )
     repository.Gtk = types.SimpleNamespace(
+        AccessibleProperty=types.SimpleNamespace(LABEL="accessible-label"),
         Box=_Container,
         Button=_Button,
         CheckButton=_CheckButton,
@@ -684,6 +696,22 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertTrue(application._controller_header.visible)
         application.do_shutdown()
 
+    def test_status_controller_is_revealed_only_after_niri_placement(self) -> None:
+        module, idle = _load_desktop_app()
+        with (
+            mock.patch.dict(module.os.environ, {"NIRI_SOCKET": "/run/user/1/niri"}),
+            mock.patch.object(module, "_place_controller_on_niri", return_value=True),
+        ):
+            application = module.DesktopApplication()
+            application._open_controller(0, 0)
+            self.assertEqual(application._controller_window.opacity, 0)
+            idle.run_next()
+            self.assertEqual(application._controller_window.opacity, 0)
+            idle.run_next()
+
+        self.assertEqual(application._controller_window.opacity, 1)
+        application.do_shutdown()
+
     def test_status_icon_can_open_profiles_before_the_settings_window(self) -> None:
         module, idle = _load_desktop_app()
         home = _profile("home")
@@ -750,8 +778,20 @@ class DesktopApplicationTests(unittest.TestCase):
             if isinstance(child, _Button)
         ]
         self.assertEqual(
-            [button.properties["label"] for button in buttons],
-            ["Disable", "Settings"],
+            [button.properties.get("icon_name") for button in buttons],
+            ["system-shutdown-symbolic", "preferences-system-symbolic"],
+        )
+        self.assertEqual(
+            [button.properties["accessible-label"] for button in buttons],
+            ["Disable home", "Settings for home"],
+        )
+        self.assertIn("success", buttons[0].css_classes)
+        self.assertEqual(
+            application._controller_add.properties["icon_name"],
+            "list-add-symbolic",
+        )
+        self.assertEqual(
+            application._controller_window.content.properties["margin_top"], 12
         )
         self.assertEqual(application._controller_add.focus_count, 1)
         original_row = application._controller_rows[0]
@@ -777,9 +817,54 @@ class DesktopApplicationTests(unittest.TestCase):
             if isinstance(child, _Button)
         ]
         self.assertEqual(
-            [button.properties["label"] for button in buttons],
-            ["Retry", "Settings"],
+            [button.properties.get("label") for button in buttons],
+            [None, "Retry", None],
         )
+        self.assertFalse(buttons[0].sensitive)
+        self.assertIn("dim-label", buttons[0].css_classes)
+        application.do_shutdown()
+
+    def test_controller_settings_builds_and_selects_the_settings_window(self) -> None:
+        module, _idle = _load_desktop_app()
+        home = _profile("home")
+        with (
+            mock.patch.object(module, "profiles", return_value=(home,)),
+            mock.patch.object(module.DesktopApplication, "_select_profile") as select,
+        ):
+            application = module.DesktopApplication()
+            application._open_settings(home)
+
+        self.assertEqual(application._window.present_count, 1)
+        self.assertEqual(application._profile_selector.get_selected(), 1)
+        select.assert_called_once_with(home)
+        application.do_shutdown()
+
+    def test_disabled_and_transitioning_profiles_color_the_power_control(self) -> None:
+        module, _idle = _load_desktop_app()
+        home = _profile("home")
+        application = module.DesktopApplication()
+        application._build_controller()
+
+        for state, color, sensitive, label in (
+            (module.ProfileState.DISABLED, "error", True, "Enable home"),
+            (module.ProfileState.ENABLING, "dim-label", True, "Disable home"),
+            (module.ProfileState.DISABLING, "dim-label", False, "Power unavailable for home"),
+        ):
+            with self.subTest(state=state):
+                application._render_controller(
+                    (
+                        module.ProfileView(
+                            home,
+                            Path("/mnt/home"),
+                            "https://home.example.test",
+                            state,
+                        ),
+                    )
+                )
+                power = application._controller_rows[0].children[-1].children[0]
+                self.assertIn(color, power.css_classes)
+                self.assertEqual(power.sensitive, sensitive)
+                self.assertEqual(power.properties["accessible-label"], label)
         application.do_shutdown()
 
     def test_controller_poll_coalesces_while_one_refresh_is_pending(self) -> None:
@@ -860,8 +945,8 @@ class DesktopApplicationTests(unittest.TestCase):
             if isinstance(child, _Button)
         ]
         self.assertEqual(
-            [button.properties["label"] for button in failed_buttons],
-            ["Settings"],
+            [button.properties.get("icon_name") for button in failed_buttons],
+            ["system-shutdown-symbolic", "preferences-system-symbolic"],
         )
         application.do_shutdown()
 
