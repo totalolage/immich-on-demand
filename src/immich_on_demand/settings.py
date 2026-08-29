@@ -287,6 +287,28 @@ def has_profile_api_keys(profile_id: str) -> bool:
         ) from error
 
 
+def profile_api_key_purposes(
+    settings: Settings, *, profile_id: str
+) -> frozenset[str]:
+    try:
+        collection = _secret_collection()
+        result: set[str] = set()
+        for purpose in ("read-only", "mutation"):
+            items = _exact_items(
+                collection,
+                _api_key_attributes(settings, purpose, profile_id),
+            )
+            if len(items) > 1:
+                raise RuntimeError("duplicate Profile API keys")
+            if items:
+                result.add(purpose)
+        return frozenset(result)
+    except Exception as error:
+        raise RuntimeError(
+            "could not inspect Profile API keys in Secret Service"
+        ) from error
+
+
 def delete_profile_api_keys(profile_id: str) -> None:
     if not isinstance(profile_id, str) or _PROFILE_ID.fullmatch(profile_id) is None:
         raise ValueError("invalid Profile ID")

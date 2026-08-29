@@ -29,7 +29,7 @@ from .controller import (
 )
 from .desktop import run_action
 from .profiles import Profile, profiles, select_profile
-from .settings import Settings, load
+from .settings import Settings, load, profile_api_key_purposes
 
 gi.require_version("Adw", "1")
 gi.require_version("Gio", "2.0")
@@ -47,6 +47,7 @@ _CONTROLLER_WIDTH = 520
 _CONTROLLER_EDGE_GAP = 8
 _PIN_POLL_SECONDS = 0.5
 _ACTION_WAIT_SECONDS = 300
+_STORED_KEY_MASK = "••••••••"
 _UPLOAD_STATES = frozenset(
     {"writing", "pending", "attempting", "committed", "blocked", "cancelled"}
 )
@@ -409,7 +410,6 @@ class DesktopApplication(Adw.Application):
         self._profile: Profile | None = None
         self._profiles: tuple[Profile, ...] = ()
         self._profile_generation = 0
-        self._profile_selector = None
         self._profile_controls: list[object] = []
         self._entries: dict[str, object] = {}
         self._remote_delete = None
@@ -476,7 +476,7 @@ class DesktopApplication(Adw.Application):
     def do_activate(self) -> None:
         if self._settings_page is None:
             self._build_window()
-            self._message.set_text("Select a Profile.")
+            self._message.set_text("Select a Library.")
         self._controller_stack.set_visible_child_name("libraries")
         self._present_controller(False)
 
@@ -537,7 +537,7 @@ class DesktopApplication(Adw.Application):
             ):
                 return 0
             if not self._choose_profile(profile):
-                self._message.set_text("Profile is not available.")
+                self._message.set_text("Library is not available.")
                 return 2
         if result is not None:
             self._message.set_text(_RESULT_MESSAGES[result])
@@ -553,7 +553,7 @@ class DesktopApplication(Adw.Application):
         try:
             profile = select_profile(profile_id)
         except (RuntimeError, ValueError):
-            self._controller_message.set_text("Profile is not available.")
+            self._controller_message.set_text("Library is not available.")
             return
         self._open_uploads(profile)
 
@@ -633,7 +633,7 @@ class DesktopApplication(Adw.Application):
         )
         profile_scroll.set_child(self._controller_list)
         overview.append(profile_scroll)
-        self._controller_message = Gtk.Label(label="Loading Profiles…", xalign=0)
+        self._controller_message = Gtk.Label(label="Loading Libraries…", xalign=0)
         _css(self._controller_message, "dim-label")
         overview.append(self._controller_message)
         self._controller_stack.add_named(overview, "libraries")
@@ -690,7 +690,7 @@ class DesktopApplication(Adw.Application):
                     result.append(
                         ProfileView(
                             profile,
-                            Path(f"Profile {profile.id} (mount unavailable)"),
+                            Path(f"Library {profile.id} (mount unavailable)"),
                             "Immich URL unavailable",
                             ProfileState.FAILED,
                             retryable=False,
@@ -712,7 +712,7 @@ class DesktopApplication(Adw.Application):
             isinstance(view, ProfileView) for view in result
         ):
             if self._controller_message is not None:
-                self._controller_message.set_text("Could not load Profiles.")
+                self._controller_message.set_text("Could not load Libraries.")
             return False
         changed = not self._controller_loaded or result != self._controller_views
         self._controller_loaded = True
@@ -728,14 +728,6 @@ class DesktopApplication(Adw.Application):
         available = tuple(view.profile for view in result)
         if available != self._profiles:
             self._profiles = available
-            if self._profile_selector is not None:
-                model = Gtk.StringList.new(
-                    ["Select a Profile", *(profile.id for profile in available)]
-                )
-                if hasattr(self._profile_selector, "set_model"):
-                    self._profile_selector.set_model(model)
-                else:
-                    self._profile_selector.model = model
         self._clear_box(self._controller_list)
         self._controller_rows.clear()
         for view in result:
@@ -854,7 +846,7 @@ class DesktopApplication(Adw.Application):
 
     def _finish_profile_operation(self, success: bool, _result: object) -> bool:
         self._controller_message.set_text(
-            "" if success else "The Profile action failed."
+            "" if success else "The Library action failed."
         )
         self._refresh_controller()
         return False
@@ -872,7 +864,7 @@ class DesktopApplication(Adw.Application):
             self._build_window()
         if not self._choose_profile(profile):
             if self._controller_message is not None:
-                self._controller_message.set_text("Profile is not available.")
+                self._controller_message.set_text("Library is not available.")
             return
         self._controller_stack.set_visible_child_name("settings")
         self._present_controller(self._controller_close_on_blur)
@@ -897,7 +889,7 @@ class DesktopApplication(Adw.Application):
         grid = Gtk.Grid(column_spacing=12, row_spacing=10)
         content.append(grid)
         fields = (
-            ("profile_id", "Profile ID", True),
+            ("profile_id", "Library ID", True),
             ("server_url", "Immich URL", True),
             ("mount_path", "Library folder", True),
             ("read_key", "Read-only API key", False),
@@ -1023,7 +1015,7 @@ class DesktopApplication(Adw.Application):
             mutation_key = self._add_entries["mutation_key"].get_text()
             enabled = self._add_enabled.get_active()
         except (OSError, TypeError, ValueError):
-            self._add_message.set_text("Check the Profile ID, URL, and folder.")
+            self._add_message.set_text("Check the Library ID, URL, and folder.")
             return
         if not self._worker.submit(
             lambda: create_profile(
@@ -1063,7 +1055,7 @@ class DesktopApplication(Adw.Application):
         )
         if view is None or view.state is not ProfileState.DISABLED:
             self._controller_message.set_text(
-                "The Profile must be Disabled before removal."
+                "The Library must be Disabled before removal."
             )
             return
         if self._remove_window is not None:
@@ -1162,7 +1154,7 @@ class DesktopApplication(Adw.Application):
         for profile_id in attention - self._notified_attention:
             notification = Gio.Notification.new("Upload needs attention")
             notification.set_body(
-                f"Profile {profile_id} has a Pending upload that cannot continue."
+                f"Library {profile_id} has a Pending upload that cannot continue."
             )
             notification.set_default_action_and_target(
                 "app.open-uploads", GLib.Variant("s", profile_id)
@@ -1212,14 +1204,8 @@ class DesktopApplication(Adw.Application):
 
         try:
             self._profiles = profiles()
-            choices = ["Select a Profile", *(profile.id for profile in self._profiles)]
         except Exception:
             self._profiles = ()
-            choices = ["Could not list Profiles"]
-        grid.attach(Gtk.Label(label="Profile", xalign=0), 0, 0, 1, 1)
-        self._profile_selector = Gtk.DropDown(model=Gtk.StringList.new(choices))
-        self._profile_selector.connect("notify::selected", self._profile_changed)
-        grid.attach(self._profile_selector, 1, 0, 1, 1)
 
         fields = (
             ("server_url", "Server URL", True),
@@ -1231,7 +1217,7 @@ class DesktopApplication(Adw.Application):
             ("read_only_key", "Read-only API key", False),
             ("mutation_key", "Mutation API key", False),
         )
-        for row, (name, label, visible) in enumerate(fields, start=1):
+        for row, (name, label, visible) in enumerate(fields):
             grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
             entry = Gtk.Entry(hexpand=True)
             entry.set_visibility(visible)
@@ -1248,7 +1234,7 @@ class DesktopApplication(Adw.Application):
                 grid.attach(self._settings_mount_choose, 2, row, 1, 1)
                 self._profile_controls.append(self._settings_mount_choose)
 
-        self._remote_delete = Gtk.CheckButton(label="Enable remote deletion")
+        self._remote_delete = Gtk.CheckButton(label="Allow delete and replacement")
         self._profile_controls.append(self._remote_delete)
         grid.attach(self._remote_delete, 1, len(fields) + 1, 1, 1)
         grid.attach(
@@ -1342,35 +1328,39 @@ class DesktopApplication(Adw.Application):
     def _clear_profile_form(self) -> None:
         for entry in self._entries.values():
             entry.set_text("")
+        for name in ("read_only_key", "mutation_key"):
+            self._entries[name].set_placeholder_text(None)
         self._remote_delete.set_active(False)
         self._uploads_label.set_text("Pending uploads not loaded.")
         self._clear_pending_upload_fields()
 
-    def _profile_changed(self, selector, _parameter) -> None:
-        selected = selector.get_selected()
-        profile = self._profiles[selected - 1] if selected else None
-        self._select_profile(profile)
-
     def _choose_profile(self, profile: Profile) -> bool:
-        for index, candidate in enumerate(self._profiles, start=1):
-            if candidate == profile:
-                self._profile_selector.set_selected(index)
-                return True
-        return False
+        if profile not in self._profiles:
+            return False
+        self._select_profile(profile)
+        return True
 
-    def _select_profile(self, profile: Profile | None) -> None:
+    def _select_profile(self, profile: Profile) -> None:
         self._profile_generation += 1
         generation = self._profile_generation
         self._profile = profile
         self._save_feedback("")
         self._clear_profile_form()
         self._set_profile_controls_sensitive(False)
-        if profile is None:
-            self._message.set_text("Select a Profile.")
-            return
-        self._message.set_text(f"Loading Profile {profile.id}.")
+        self._message.set_text(f"Loading Library {profile.id}.")
+
+        def load_profile() -> tuple[Settings, frozenset[str] | None]:
+            settings = load(profile.config / "config.json")
+            try:
+                purposes = profile_api_key_purposes(
+                    settings, profile_id=profile.id
+                )
+            except RuntimeError:
+                purposes = None
+            return settings, purposes
+
         if not self._worker.submit(
-            lambda: load(profile.config / "config.json"),
+            load_profile,
             lambda success, result: self._finish_load(
                 profile, generation, success, result
             ),
@@ -1379,7 +1369,7 @@ class DesktopApplication(Adw.Application):
 
     def _capture_profile(self) -> tuple[Profile, int] | None:
         if self._profile is None:
-            self._message.set_text("Select a Profile.")
+            self._message.set_text("Select a Library.")
             return None
         return self._profile, self._profile_generation
 
@@ -1395,24 +1385,43 @@ class DesktopApplication(Adw.Application):
     ) -> bool:
         if self._profile != profile or self._profile_generation != generation:
             return False
-        if not success or not isinstance(result, Settings):
-            if self._message.get_text() == f"Loading Profile {profile.id}.":
-                self._message.set_text(f"Could not load Profile {profile.id}.")
+        if (
+            not success
+            or not isinstance(result, tuple)
+            or len(result) != 2
+            or not isinstance(result[0], Settings)
+            or (result[1] is not None and not isinstance(result[1], frozenset))
+        ):
+            if self._message.get_text() == f"Loading Library {profile.id}.":
+                self._message.set_text(f"Could not load Library {profile.id}.")
             return False
+        settings, purposes = result
         values = {
-            "server_url": result.server_url,
-            "mount_path": str(result.mount_path),
-            "cache_max_bytes": str(result.cache_max_bytes),
-            "cache_max_age_seconds": str(result.cache_max_age_seconds),
-            "minimum_free_bytes": str(result.minimum_free_bytes),
-            "refresh_seconds": str(result.refresh_seconds),
+            "server_url": settings.server_url,
+            "mount_path": str(settings.mount_path),
+            "cache_max_bytes": str(settings.cache_max_bytes),
+            "cache_max_age_seconds": str(settings.cache_max_age_seconds),
+            "minimum_free_bytes": str(settings.minimum_free_bytes),
+            "refresh_seconds": str(settings.refresh_seconds),
         }
         for name, value in values.items():
             self._entries[name].set_text(value)
-        self._remote_delete.set_active(result.remote_delete)
+        self._remote_delete.set_active(settings.remote_delete)
+        for name, purpose in (
+            ("read_only_key", "read-only"),
+            ("mutation_key", "mutation"),
+        ):
+            placeholder = (
+                "Status unavailable"
+                if purposes is None
+                else _STORED_KEY_MASK
+                if purpose in purposes
+                else "Not configured"
+            )
+            self._entries[name].set_placeholder_text(placeholder)
         self._set_profile_controls_sensitive(True)
-        if self._message.get_text() == f"Loading Profile {profile.id}.":
-            self._message.set_text(f"Profile {profile.id} loaded.")
+        if self._message.get_text() == f"Loading Library {profile.id}.":
+            self._message.set_text(f"Library {profile.id} loaded.")
         return False
 
     def _settings_from_form(self) -> Settings:
@@ -1433,7 +1442,7 @@ class DesktopApplication(Adw.Application):
     def _save_settings(self, _button) -> None:
         captured = self._capture_profile()
         if captured is None:
-            self._save_feedback("Select a Profile.", "error")
+            self._save_feedback("Select a Library.", "error")
             return
         profile, generation = captured
         try:
@@ -1443,6 +1452,14 @@ class DesktopApplication(Adw.Application):
             return
         read_only_key = self._entries["read_only_key"].get_text()
         mutation_key = self._entries["mutation_key"].get_text()
+        replacements = frozenset(
+            purpose
+            for purpose, key in (
+                ("read-only", read_only_key),
+                ("mutation", mutation_key),
+            )
+            if key
+        )
 
         def persist() -> Settings:
             update_profile(profile, settings, read_only_key, mutation_key)
@@ -1451,7 +1468,7 @@ class DesktopApplication(Adw.Application):
         if not self._worker.submit(
             persist,
             lambda success, result: self._finish_save(
-                profile, generation, success, result
+                profile, generation, replacements, success, result
             ),
         ):
             self._save_feedback("Desktop worker is busy.", "error")
@@ -1470,6 +1487,7 @@ class DesktopApplication(Adw.Application):
         self,
         profile: Profile,
         generation: int,
+        replacements: frozenset[str],
         success: bool,
         _result,
     ) -> bool:
@@ -1479,6 +1497,13 @@ class DesktopApplication(Adw.Application):
             "Settings saved." if success else "Could not save settings.",
             "success" if success else "error",
         )
+        if success:
+            for name, purpose in (
+                ("read_only_key", "read-only"),
+                ("mutation_key", "mutation"),
+            ):
+                if purpose in replacements:
+                    self._entries[name].set_placeholder_text(_STORED_KEY_MASK)
         return False
 
     def _refresh_uploads(self, _button=None) -> None:

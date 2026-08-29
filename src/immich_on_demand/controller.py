@@ -21,7 +21,13 @@ from .profiles import (
     select_profile,
     write_profile_lifecycle,
 )
-from .settings import Settings, load, save, store_api_key
+from .settings import (
+    Settings,
+    load,
+    profile_api_key_purposes,
+    save,
+    store_api_key,
+)
 
 
 class ProfileState(StrEnum):
@@ -241,6 +247,19 @@ def update_profile(
             raise RuntimeError("could not stop Profile service")
     try:
         with manage_profile(profile, settings.mount_path):
+            previous = load(profile.config / "config.json")
+            if previous.server_origin != settings.server_origin:
+                purposes = profile_api_key_purposes(
+                    previous, profile_id=profile.id
+                )
+                if not read_key:
+                    raise ValueError(
+                        "a read-only API key is required when changing servers"
+                    )
+                if "mutation" in purposes and not mutation_key:
+                    raise ValueError(
+                        "a mutation API key is required when changing servers"
+                    )
             save(settings, profile.config / "config.json")
             if read_key:
                 store_api_key(

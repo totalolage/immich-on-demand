@@ -14,6 +14,7 @@ from immich_on_demand.settings import (
     has_profile_api_keys,
     load,
     load_api_key,
+    profile_api_key_purposes,
     save,
     store_api_key,
 )
@@ -83,6 +84,40 @@ class _SecretCollection:
 
 
 class SettingsTest(unittest.TestCase):
+    def test_profile_api_key_purposes_reports_exact_items_without_reading_secrets(self) -> None:
+        collection = _SecretCollection(
+            [
+                _SecretItem("read-secret", self._attributes("home"), locked=True),
+                _SecretItem(
+                    "mutation-secret",
+                    self._attributes("home", "mutation"),
+                    locked=True,
+                ),
+                _SecretItem(
+                    "wrong-server",
+                    {
+                        **self._attributes("home", "mutation"),
+                        "server": "https://old.example.test",
+                    },
+                ),
+                _SecretItem(
+                    "superset",
+                    {**self._attributes("home"), "extra": "ignored"},
+                ),
+            ]
+        )
+
+        with patch(
+            "immich_on_demand.settings._secret_collection",
+            return_value=collection,
+        ):
+            self.assertEqual(
+                profile_api_key_purposes(self._settings(), profile_id="home"),
+                frozenset({"read-only", "mutation"}),
+            )
+
+        self.assertTrue(all(item.locked for item in collection.items[:2]))
+
     def test_delete_profile_api_keys_removes_only_exact_profile_items(self) -> None:
         home = self._attributes("home")
         deleted = [

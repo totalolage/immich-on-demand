@@ -218,6 +218,7 @@ class _Entry:
         self._text = ""
         self.visible = True
         self.sensitive = True
+        self.placeholder_text = None
 
     def get_text(self) -> str:
         return self._text
@@ -227,6 +228,12 @@ class _Entry:
 
     def set_visibility(self, visible: bool) -> None:
         self.visible = visible
+
+    def get_placeholder_text(self):
+        return self.placeholder_text
+
+    def set_placeholder_text(self, text) -> None:
+        self.placeholder_text = text
 
     def set_sensitive(self, sensitive: bool) -> None:
         self.sensitive = sensitive
@@ -334,33 +341,6 @@ class _CssProvider:
         self.value = value
 
 
-class _StringList(list[str]):
-    @classmethod
-    def new(cls, values: list[str]) -> "_StringList":
-        return cls(values)
-
-
-class _DropDown:
-    def __init__(self, **properties) -> None:
-        self.model = properties["model"]
-        self._selected = 0
-        self._callback = None
-
-    def connect(self, signal: str, callback) -> None:
-        if signal != "notify::selected":
-            raise AssertionError(f"unexpected signal: {signal}")
-        self._callback = callback
-
-    def get_selected(self) -> int:
-        return self._selected
-
-    def set_selected(self, selected: int) -> None:
-        changed = selected != self._selected
-        self._selected = selected
-        if changed and self._callback is not None:
-            self._callback(self, None)
-
-
 class _CommandLine:
     def __init__(self, arguments: list[str]) -> None:
         self._arguments = arguments
@@ -457,7 +437,6 @@ def _load_desktop_app():
         Box=_Container,
         Button=_Button,
         CheckButton=_CheckButton,
-        DropDown=_DropDown,
         Entry=_Entry,
         FileDialog=_FileDialog,
         Grid=_Grid,
@@ -465,7 +444,6 @@ def _load_desktop_app():
         Stack=_Stack,
         Label=_Label,
         Orientation=types.SimpleNamespace(HORIZONTAL=1, VERTICAL=2),
-        StringList=_StringList,
         CssProvider=_CssProvider,
         StyleContext=types.SimpleNamespace(
             add_provider_for_display=lambda *_arguments: None
@@ -491,10 +469,12 @@ def _selected_application(module, idle, profile: Profile, settings: Settings):
     with (
         mock.patch.object(module, "profiles", return_value=(profile,)),
         mock.patch.object(module, "load", return_value=settings),
+        mock.patch.object(
+            module, "profile_api_key_purposes", return_value=frozenset()
+        ),
     ):
         application = module.DesktopApplication()
-        application.do_activate()
-        application._profile_selector.set_selected(1)
+        application._open_settings(profile)
         idle.run_next()
     return application
 
@@ -521,14 +501,10 @@ class DesktopApplicationTests(unittest.TestCase):
             application._restore_button.click()
 
         self.assertIsNone(application._profile)
-        self.assertEqual(
-            list(application._profile_selector.model),
-            ["Select a Profile", "home"],
-        )
         self.assertTrue(
             all(not control.sensitive for control in application._profile_controls)
         )
-        self.assertEqual(application._message.get_text(), "Select a Profile.")
+        self.assertEqual(application._message.get_text(), "Select a Library.")
         load.assert_not_called()
         run_action.assert_not_called()
         update_profile.assert_not_called()
@@ -663,7 +639,7 @@ class DesktopApplicationTests(unittest.TestCase):
             application = module.DesktopApplication()
             application.do_startup()
             idle.run_next()
-            self.assertIsNone(application._profile_selector)
+            self.assertIsNone(application._settings_page)
             application._open_controller(1900, 16)
 
         self.assertEqual(len(application._controller_rows), 1)
@@ -806,7 +782,6 @@ class DesktopApplicationTests(unittest.TestCase):
 
         self.assertEqual(application._controller_window.present_count, 1)
         self.assertEqual(application._controller_stack.visible_name, "settings")
-        self.assertEqual(application._profile_selector.get_selected(), 1)
         self.assertIs(
             application._settings_page.children[0].children[0],
             application._settings_back,
@@ -824,6 +799,51 @@ class DesktopApplicationTests(unittest.TestCase):
         select.assert_called_once_with(home)
         application._settings_back.click()
         self.assertEqual(application._controller_stack.visible_name, "libraries")
+        application.do_shutdown()
+
+    def test_settings_gear_opens_one_library_without_a_selector_and_masks_stored_keys(self) -> None:
+        module, idle = _load_desktop_app()
+        home = _profile("home")
+        settings = _settings()
+
+        def descendants(widget):
+            yield widget
+            for child in getattr(widget, "children", ()):
+                yield from descendants(child)
+
+        with (
+            mock.patch.object(module, "profiles", return_value=(home,)),
+            mock.patch.object(module, "load", return_value=settings),
+            mock.patch.object(
+                module,
+                "profile_api_key_purposes",
+                return_value=frozenset({"read-only"}),
+            ) as key_purposes,
+        ):
+            application = module.DesktopApplication()
+            application._open_settings(home)
+            idle.run_next()
+
+        self.assertIs(application._profile, home)
+        self.assertNotIn(
+            "Profile",
+            [
+                widget.get_text()
+                for widget in descendants(application._settings_page)
+                if isinstance(widget, _Label)
+            ],
+        )
+        self.assertEqual(
+            application._entries["read_only_key"].get_placeholder_text(),
+            "••••••••",
+        )
+        self.assertEqual(
+            application._entries["mutation_key"].get_placeholder_text(),
+            "Not configured",
+        )
+        self.assertEqual(application._entries["read_only_key"].get_text(), "")
+        self.assertEqual(application._entries["mutation_key"].get_text(), "")
+        key_purposes.assert_called_once_with(settings, profile_id="home")
         application.do_shutdown()
 
     def test_disabled_and_transitioning_profiles_color_the_power_control(self) -> None:
@@ -1114,11 +1134,13 @@ class DesktopApplicationTests(unittest.TestCase):
         with (
             mock.patch.object(module, "profiles", return_value=(profile,)),
             mock.patch.object(module, "load", side_effect=load_profile),
+            mock.patch.object(
+                module, "profile_api_key_purposes", return_value=frozenset()
+            ),
         ):
             application = module.DesktopApplication()
-            application.do_activate()
-            application._profile_selector.set_selected(1)
-            self.assertEqual(application._message.get_text(), "Loading Profile home.")
+            application._open_settings(profile)
+            self.assertEqual(application._message.get_text(), "Loading Library home.")
             idle.run_next()
 
         self.assertEqual(calls[0][0], profile.config / "config.json")
@@ -1131,7 +1153,7 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertTrue(
             all(control.sensitive for control in application._profile_controls)
         )
-        self.assertEqual(application._message.get_text(), "Profile home loaded.")
+        self.assertEqual(application._message.get_text(), "Library home loaded.")
         application.do_shutdown()
 
     def test_profile_change_discards_stale_load_completion(self) -> None:
@@ -1145,14 +1167,16 @@ class DesktopApplicationTests(unittest.TestCase):
         with (
             mock.patch.object(module, "profiles", return_value=(home, work)),
             mock.patch.object(module, "load", side_effect=load_profile),
+            mock.patch.object(
+                module, "profile_api_key_purposes", return_value=frozenset()
+            ),
         ):
             application = module.DesktopApplication()
-            application.do_activate()
-            application._profile_selector.set_selected(1)
-            application._profile_selector.set_selected(2)
+            application._open_settings(home)
+            application._open_settings(work)
             idle.run_next()
             self.assertEqual(application._entries["server_url"].get_text(), "")
-            self.assertEqual(application._message.get_text(), "Loading Profile work.")
+            self.assertEqual(application._message.get_text(), "Loading Library work.")
             idle.run_next()
 
         self.assertEqual(application._profile, work)
@@ -1160,10 +1184,6 @@ class DesktopApplicationTests(unittest.TestCase):
             application._entries["server_url"].get_text(),
             "https://work.example.test",
         )
-        application._profile_selector.set_selected(0)
-        self.assertIsNone(application._profile)
-        self.assertEqual(application._entries["server_url"].get_text(), "")
-        self.assertEqual(application._message.get_text(), "Select a Profile.")
         application.do_shutdown()
 
     def test_save_delegates_the_selected_profile_and_clears_keys(self) -> None:
@@ -1203,6 +1223,14 @@ class DesktopApplicationTests(unittest.TestCase):
         )
         self.assertEqual(application._save_message.get_text(), "Settings saved.")
         self.assertIn("success", application._save_message.css_classes)
+        self.assertEqual(
+            application._entries["read_only_key"].get_placeholder_text(),
+            "••••••••",
+        )
+        self.assertEqual(
+            application._entries["mutation_key"].get_placeholder_text(),
+            "••••••••",
+        )
         application.do_shutdown()
 
     def test_settings_failure_is_shown_beside_save_without_details(self) -> None:
@@ -1245,24 +1273,26 @@ class DesktopApplicationTests(unittest.TestCase):
         with (
             mock.patch.object(module, "profiles", return_value=(home, work)),
             mock.patch.object(module, "load", side_effect=load_profile),
+            mock.patch.object(
+                module, "profile_api_key_purposes", return_value=frozenset()
+            ),
             mock.patch.object(module, "run_action", side_effect=restore),
         ):
             application = module.DesktopApplication()
-            application.do_activate()
-            application._profile_selector.set_selected(1)
+            application._open_settings(home)
             idle.run_next()
             application._restore_entry.set_text(ASSET_ID)
             application._restore_button.click()
             self.assertTrue(started.wait(timeout=2))
-            application._profile_selector.set_selected(2)
+            application._open_settings(work)
             release.set()
             idle.run_next()
-            self.assertEqual(application._message.get_text(), "Loading Profile work.")
+            self.assertEqual(application._message.get_text(), "Loading Library work.")
             idle.run_next()
 
         self.assertEqual(calls, [(home, "restore", ASSET_ID)])
         self.assertEqual(application._profile, work)
-        self.assertEqual(application._message.get_text(), "Profile work loaded.")
+        self.assertEqual(application._message.get_text(), "Library work loaded.")
         application.do_shutdown()
 
     def test_pending_upload_pagination_captures_one_profile(self) -> None:
@@ -1505,12 +1535,14 @@ class DesktopApplicationTests(unittest.TestCase):
             mock.patch.object(module, "profiles", return_value=(home, work)),
             mock.patch.object(module, "select_profile", return_value=home),
             mock.patch.object(module, "load", side_effect=load_profile) as load,
+            mock.patch.object(
+                module, "profile_api_key_purposes", return_value=frozenset()
+            ),
         ):
             application = module.DesktopApplication()
-            application.do_activate()
-            application._profile_selector.set_selected(2)
+            application._open_settings(work)
             idle.run_next()
-            self.assertEqual(application._message.get_text(), "Profile work loaded.")
+            self.assertEqual(application._message.get_text(), "Library work loaded.")
 
             result = application.do_command_line(
                 _CommandLine(
@@ -1520,7 +1552,7 @@ class DesktopApplicationTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertEqual(application._profile, work)
-        self.assertEqual(application._message.get_text(), "Profile work loaded.")
+        self.assertEqual(application._message.get_text(), "Library work loaded.")
         self.assertEqual(load.call_count, 1)
         application.do_shutdown()
 
@@ -1542,7 +1574,7 @@ class DesktopApplicationTests(unittest.TestCase):
                 2,
             )
             self.assertEqual(
-                application._message.get_text(), "Profile is not available."
+                application._message.get_text(), "Library is not available."
             )
             self.assertEqual(
                 application.do_command_line(

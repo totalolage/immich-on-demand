@@ -77,6 +77,7 @@ class ControllerTest(unittest.TestCase):
                 "immich_on_demand.controller.manage_profile",
                 return_value=Managed(),
             ),
+            patch("immich_on_demand.controller.load", return_value=configured),
             patch(
                 "immich_on_demand.controller.save",
                 side_effect=lambda value, path: events.append(("save", value, path)),
@@ -129,6 +130,7 @@ class ControllerTest(unittest.TestCase):
                 return_value=ProfileLifecycle.ENABLED,
             ),
             patch("immich_on_demand.controller.manage_profile"),
+            patch("immich_on_demand.controller.load", return_value=configured),
             patch(
                 "immich_on_demand.controller.save",
                 side_effect=RuntimeError("save failed"),
@@ -142,6 +144,33 @@ class ControllerTest(unittest.TestCase):
             [command[2] for command in commands],
             ["stop", "start"],
         )
+
+    def test_server_change_requires_replacement_for_each_stored_key(self) -> None:
+        selected = profile(Path("/profiles/home"))
+        previous = settings(Path("/profiles/home"))
+        changed = Settings("https://new.example.test", previous.mount_path)
+
+        with (
+            patch(
+                "immich_on_demand.controller.read_profile_lifecycle",
+                return_value=ProfileLifecycle.DISABLED,
+            ),
+            patch("immich_on_demand.controller.manage_profile"),
+            patch("immich_on_demand.controller.load", return_value=previous),
+            patch(
+                "immich_on_demand.controller.profile_api_key_purposes",
+                return_value=frozenset({"read-only", "mutation"}),
+            ),
+            patch("immich_on_demand.controller.save") as save,
+            patch("immich_on_demand.controller.store_api_key") as store,
+        ):
+            with self.assertRaisesRegex(ValueError, "read-only API key"):
+                update_profile(selected, changed, "", "")
+            with self.assertRaisesRegex(ValueError, "mutation API key"):
+                update_profile(selected, changed, "new-read", "")
+
+        save.assert_not_called()
+        store.assert_not_called()
 
     def test_create_uses_empty_selected_folder_config_first_and_optional_enable(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
