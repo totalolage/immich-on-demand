@@ -379,7 +379,7 @@ class DesktopApplication(Adw.Application):
         self._controller_views: tuple[ProfileView, ...] = ()
         self._controller_loaded = False
         self._controller_refresh_pending = False
-        self._controller_focus_tracker = None
+        self._controller_clear_focus = False
         self._controller_add = None
         self._controller_poll = 0
         self._controller_layer_shell = False
@@ -482,10 +482,8 @@ class DesktopApplication(Adw.Application):
         if self._controller_window is None:
             self._build_controller()
         self._controller_close_on_blur = from_status_icon
-        self._controller_was_active = (
-            self._controller_focus_tracker is not None
-            and self._controller_focus_tracker.contains_focus()
-        )
+        self._controller_was_active = self._controller_window.is_active()
+        self._controller_clear_focus = from_status_icon
         self._controller_window.set_decorated(not from_status_icon)
         self._controller_header.set_visible(not from_status_icon)
         if self._controller_layer_shell:
@@ -494,6 +492,8 @@ class DesktopApplication(Adw.Application):
                 Gtk4LayerShell.KeyboardMode.ON_DEMAND,
             )
         self._controller_window.present()
+        if self._controller_window.is_active():
+            self._controller_active_changed(self._controller_window, None)
 
     def _open_controller(self, x: int | None, y: int | None) -> None:
         self._present_controller(x is not None and y is not None)
@@ -571,6 +571,9 @@ class DesktopApplication(Adw.Application):
         )
         self._controller_window.set_hide_on_close(True)
         self._controller_window.set_resizable(False)
+        self._controller_window.connect(
+            "notify::is-active", self._controller_active_changed
+        )
         self._controller_layer_shell = Gtk4LayerShell.is_supported()
         if self._controller_layer_shell:
             Gtk4LayerShell.init_for_window(self._controller_window)
@@ -634,29 +637,23 @@ class DesktopApplication(Adw.Application):
         self._controller_stack.add_named(overview, "libraries")
         content.append(self._controller_stack)
         self._controller_add = add
-        self._controller_focus_tracker = Gtk.EventControllerFocus()
-        self._controller_focus_tracker.connect(
-            "enter", self._controller_focus_entered
-        )
-        self._controller_focus_tracker.connect(
-            "leave", self._controller_focus_left
-        )
-        content.add_controller(self._controller_focus_tracker)
         self._controller_window.set_content(content)
         if self._controller_loaded:
             self._render_controller(self._controller_views)
 
-    def _controller_focus_entered(self, _controller) -> None:
-        self._controller_was_active = True
-
-    def _controller_focus_left(self, _controller) -> None:
-        if (
+    def _controller_active_changed(self, window, _property) -> None:
+        if window.is_active():
+            self._controller_was_active = True
+            if self._controller_clear_focus:
+                self._controller_clear_focus = False
+                window.set_focus(None)
+        elif (
             self._controller_close_on_blur
             and self._controller_was_active
             and not self._add_pending
             and self._controller_stack.get_visible_child_name() == "libraries"
         ):
-            self._controller_window.close()
+            window.close()
 
     @staticmethod
     def _clear_box(box) -> None:
@@ -977,7 +974,7 @@ class DesktopApplication(Adw.Application):
     def _choose_mount(self, entry, message, title: str) -> None:
         dialog = Gtk.FileDialog(title=title)
         dialog.select_folder(
-            self._controller_window,
+            None,
             None,
             lambda selected, result: self._finish_mount(
                 selected, result, entry, message

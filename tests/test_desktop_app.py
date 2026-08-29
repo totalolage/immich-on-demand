@@ -129,6 +129,7 @@ class _ApplicationWindow:
         self.resizable = True
         self.decorated = True
         self.active = False
+        self.focus_history: list[object | None] = []
         self.callbacks = {}
 
     def set_content(self, content) -> None:
@@ -163,32 +164,14 @@ class _ApplicationWindow:
         if callback is not None:
             callback(self, None)
 
-
-class _FocusController:
-    def __init__(self) -> None:
-        self.callbacks = {}
-        self._contains_focus = False
-
-    def connect(self, signal: str, callback) -> None:
-        self.callbacks[signal] = callback
-
-    def contains_focus(self) -> bool:
-        return self._contains_focus
-
-    def enter(self) -> None:
-        self._contains_focus = True
-        self.callbacks["enter"](self)
-
-    def leave(self) -> None:
-        self._contains_focus = False
-        self.callbacks["leave"](self)
+    def set_focus(self, widget) -> None:
+        self.focus_history.append(widget)
 
 
 class _Container:
     def __init__(self, **properties) -> None:
         self.properties = properties
         self.children: list[object] = []
-        self.controllers: list[object] = []
         self.visible = True
 
     def append(self, child) -> None:
@@ -199,10 +182,6 @@ class _Container:
 
     def set_visible(self, value: bool) -> None:
         self.visible = value
-
-    def add_controller(self, controller) -> None:
-        self.controllers.append(controller)
-
 
 class _Stack(_Container):
     def __init__(self, **properties) -> None:
@@ -477,7 +456,6 @@ def _load_desktop_app():
         CheckButton=_CheckButton,
         DropDown=_DropDown,
         Entry=_Entry,
-        EventControllerFocus=_FocusController,
         FileDialog=_FileDialog,
         Grid=_Grid,
         ScrolledWindow=_Container,
@@ -630,6 +608,7 @@ class DesktopApplicationTests(unittest.TestCase):
         calls = list(module.Gtk4LayerShell.calls)
         window.set_active(True)
         self.assertEqual(module.Gtk4LayerShell.calls, calls)
+        self.assertEqual(window.focus_history, [None])
         application.do_shutdown()
 
     def test_status_controller_is_undecorated_and_closes_on_focus_loss(self) -> None:
@@ -650,8 +629,8 @@ class DesktopApplicationTests(unittest.TestCase):
                 labels.append(widget.get_text())
             pending.extend(getattr(widget, "children", ()))
         self.assertNotIn("Libraries", labels)
-        application._controller_focus_tracker.enter()
-        application._controller_focus_tracker.leave()
+        application._controller_window.set_active(True)
+        application._controller_window.set_active(False)
         self.assertTrue(application._controller_window.closed)
 
         application._open_controller(1900, 16)
@@ -665,18 +644,6 @@ class DesktopApplicationTests(unittest.TestCase):
         application.do_activate()
         self.assertTrue(application._controller_window.decorated)
         self.assertTrue(application._controller_header.visible)
-        application.do_shutdown()
-
-    def test_child_surface_focus_does_not_dismiss_the_controller(self) -> None:
-        module, _idle = _load_desktop_app()
-        application = module.DesktopApplication()
-        application._open_controller(1900, 16)
-        application._controller_focus_tracker.enter()
-
-        application._controller_window.set_active(False)
-
-        self.assertFalse(application._controller_window.closed)
-        self.assertTrue(application._controller_focus_tracker.contains_focus())
         application.do_shutdown()
 
     def test_status_icon_can_open_profiles_before_the_settings_window(self) -> None:
@@ -967,7 +934,7 @@ class DesktopApplicationTests(unittest.TestCase):
         module, _idle = _load_desktop_app()
         application = module.DesktopApplication()
         application._open_controller(1900, 16)
-        application._controller_focus_tracker.enter()
+        application._controller_window.set_active(True)
 
         application._begin_add()
         self.assertTrue(application._add_enabled.get_active())
@@ -983,9 +950,8 @@ class DesktopApplicationTests(unittest.TestCase):
         )
         application._choose_add_mount(None)
         assert _FileDialog.last is not None
-        self.assertIs(_FileDialog.last.parent, application._controller_window)
-        application._controller_focus_tracker.enter()
-        application._controller_focus_tracker.leave()
+        self.assertIsNone(_FileDialog.last.parent)
+        application._controller_window.set_active(False)
         self.assertFalse(application._controller_window.closed)
         selected = types.SimpleNamespace(get_path=lambda: "/mnt/new-library")
         _FileDialog.last.callback(_FileDialog.last, selected)
@@ -1008,13 +974,13 @@ class DesktopApplicationTests(unittest.TestCase):
         application = _selected_application(module, idle, home, _settings())
         application._present_controller(True)
         application._controller_stack.set_visible_child_name("settings")
-        application._controller_focus_tracker.enter()
+        application._controller_window.set_active(True)
 
         self.assertFalse(application._entries["mount_path"].properties["editable"])
         application._settings_mount_choose.click()
         assert _FileDialog.last is not None
-        self.assertIs(_FileDialog.last.parent, application._controller_window)
-        application._controller_focus_tracker.leave()
+        self.assertIsNone(_FileDialog.last.parent)
+        application._controller_window.set_active(False)
         self.assertFalse(application._controller_window.closed)
         selected = types.SimpleNamespace(get_path=lambda: "/mnt/changed")
         _FileDialog.last.callback(_FileDialog.last, selected)
@@ -1030,9 +996,9 @@ class DesktopApplicationTests(unittest.TestCase):
             application = module.DesktopApplication()
             application._open_settings(home)
         application._controller_close_on_blur = True
-        application._controller_focus_tracker.enter()
+        application._controller_window.set_active(True)
 
-        application._controller_focus_tracker.leave()
+        application._controller_window.set_active(False)
 
         self.assertEqual(application._controller_stack.visible_name, "settings")
         self.assertFalse(application._controller_window.closed)
