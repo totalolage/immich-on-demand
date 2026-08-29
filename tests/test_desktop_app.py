@@ -387,7 +387,7 @@ class _LayerShell:
     calls: list[tuple[object, ...]] = []
     supported = True
     Edge = types.SimpleNamespace(TOP="top", RIGHT="right")
-    Layer = types.SimpleNamespace(TOP="top")
+    Layer = types.SimpleNamespace(TOP="top", BOTTOM="bottom")
     KeyboardMode = types.SimpleNamespace(
         EXCLUSIVE="exclusive", ON_DEMAND="on-demand"
     )
@@ -980,12 +980,20 @@ class DesktopApplicationTests(unittest.TestCase):
         application._settings_mount_choose.click()
         assert _FileDialog.last is not None
         self.assertIsNone(_FileDialog.last.parent)
+        self.assertEqual(
+            module.Gtk4LayerShell.calls[-1],
+            ("layer", application._controller_window, "bottom"),
+        )
         application._controller_window.set_active(False)
         self.assertFalse(application._controller_window.closed)
         selected = types.SimpleNamespace(get_path=lambda: "/mnt/changed")
         _FileDialog.last.callback(_FileDialog.last, selected)
 
         self.assertEqual(application._entries["mount_path"].get_text(), "/mnt/changed")
+        self.assertEqual(
+            module.Gtk4LayerShell.calls[-1],
+            ("layer", application._controller_window, "top"),
+        )
         self.assertFalse(application._controller_window.closed)
         application.do_shutdown()
 

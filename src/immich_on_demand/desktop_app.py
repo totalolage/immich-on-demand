@@ -973,16 +973,28 @@ class DesktopApplication(Adw.Application):
 
     def _choose_mount(self, entry, message, title: str) -> None:
         dialog = Gtk.FileDialog(title=title)
-        dialog.select_folder(
-            None,
-            None,
-            lambda selected, result: self._finish_mount(
-                selected, result, entry, message
-            ),
-        )
+        parent = self._controller_window
+        if self._controller_layer_shell:
+            Gtk4LayerShell.set_layer(
+                self._controller_window, Gtk4LayerShell.Layer.BOTTOM
+            )
+            parent = None
+        try:
+            dialog.select_folder(
+                parent,
+                None,
+                lambda selected, result: self._finish_mount(
+                    selected, result, entry, message
+                ),
+            )
+        except Exception:
+            if self._controller_layer_shell:
+                Gtk4LayerShell.set_layer(
+                    self._controller_window, Gtk4LayerShell.Layer.TOP
+                )
+            raise
 
-    @staticmethod
-    def _finish_mount(dialog, result, entry, message) -> None:
+    def _finish_mount(self, dialog, result, entry, message) -> None:
         try:
             selected = dialog.select_folder_finish(result)
             path = selected.get_path()
@@ -992,6 +1004,11 @@ class DesktopApplication(Adw.Application):
             message.set_text("")
         except Exception:
             message.set_text("No Library folder was selected.")
+        finally:
+            if self._controller_layer_shell:
+                Gtk4LayerShell.set_layer(
+                    self._controller_window, Gtk4LayerShell.Layer.TOP
+                )
 
     def _create_add_profile(self, _button) -> None:
         if self._add_pending:
