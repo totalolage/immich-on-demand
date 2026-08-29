@@ -37,10 +37,14 @@ def _load_desktop_module():
     repository.Gdk = types.SimpleNamespace()
     repository.GLib = types.SimpleNamespace()
     repository.Gtk = types.SimpleNamespace()
+    repository.Gtk4LayerShell = types.SimpleNamespace()
     repository.Pango = types.SimpleNamespace()
     gi.repository = repository
     sys.modules.pop("immich_on_demand.desktop_app", None)
-    with mock.patch.dict(sys.modules, {"gi": gi, "gi.repository": repository}):
+    with (
+        mock.patch("ctypes.CDLL"),
+        mock.patch.dict(sys.modules, {"gi": gi, "gi.repository": repository}),
+    ):
         return importlib.import_module("immich_on_demand.desktop_app")
 
 

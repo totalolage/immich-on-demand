@@ -10,6 +10,7 @@ provides=("immich-on-demand=$pkgver")
 conflicts=('immich-on-demand')
 depends=(
   'gtk4'
+  'gtk4-layer-shell'
   'hicolor-icon-theme'
   'libadwaita'
   'libsecret'

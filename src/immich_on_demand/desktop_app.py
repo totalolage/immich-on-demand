@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from ctypes import CDLL
 import json
-import os
 from pathlib import Path
-import socket
 import subprocess
 import sys
 import threading
 from uuid import UUID
+
+# gtk4-layer-shell must be loaded before GTK imports libwayland-client.
+CDLL("libgtk4-layer-shell.so.0")
 
 import gi
 import trio
@@ -31,9 +33,10 @@ from .settings import Settings, load, save, store_api_key
 gi.require_version("Adw", "1")
 gi.require_version("Gio", "2.0")
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
 gi.require_version("Pango", "1.0")
 
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Gtk4LayerShell, Pango
 
 
 _APPLICATION_ID = "net.kalny.ImmichOnDemand"
@@ -41,9 +44,6 @@ _PROGRAM_NAME = "immich-on-demand-desktop"
 _CONTROLLER_TITLE = "Libraries"
 _CONTROLLER_WIDTH = 520
 _CONTROLLER_EDGE_GAP = 8
-_CONTROLLER_BELOW_ICON = 24
-_NIRI_REVEAL_DELAY_MS = 400
-_NIRI_REPLY_LIMIT = 1 << 20
 _PIN_POLL_SECONDS = 0.5
 _ACTION_WAIT_SECONDS = 300
 _UPLOAD_STATES = frozenset(
@@ -129,103 +129,6 @@ def _relay_result(profile: Profile, name: str) -> None:
         )
     except OSError:
         pass
-
-
-def _niri_request(request: object) -> object:
-    path = os.environ["NIRI_SOCKET"]
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(0.5)
-        connection.connect(path)
-        connection.sendall(
-            json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
-        )
-        connection.shutdown(socket.SHUT_WR)
-        with connection.makefile("rb") as reader:
-            raw = reader.readline(_NIRI_REPLY_LIMIT + 1)
-    if not raw or len(raw) > _NIRI_REPLY_LIMIT:
-        raise ValueError("invalid Niri response")
-    response = json.loads(raw)
-    if not isinstance(response, dict) or set(response) != {"Ok"}:
-        raise ValueError("Niri action failed")
-    return response["Ok"]
-
-
-def _place_controller_on_niri(x: int, y: int) -> bool:
-    if "NIRI_SOCKET" not in os.environ:
-        return True
-
-    try:
-        windows = _niri_request("Windows")
-        target = next(
-            (
-                window
-                for window in windows["Windows"]
-                if window.get("app_id") == _APPLICATION_ID
-                and window.get("title") == _CONTROLLER_TITLE
-            ),
-            None,
-        )
-        if target is None:
-            return False
-
-        outputs = _niri_request("Outputs")
-        output_name, logical = next(
-            (
-                (name, output.get("logical"))
-                for name, output in outputs["Outputs"].items()
-                if (x, y) != (0, 0)
-                if output.get("logical") is not None
-                and output["logical"]["x"] <= x
-                < output["logical"]["x"] + output["logical"]["width"]
-                and output["logical"]["y"] <= y
-                < output["logical"]["y"] + output["logical"]["height"]
-            ),
-            (None, None),
-        )
-        if output_name is None or logical is None:
-            focused = _niri_request("FocusedOutput")["FocusedOutput"]
-            if focused is None or focused.get("logical") is None:
-                return True
-            output_name = focused["name"]
-            logical = focused["logical"]
-            x = logical["x"] + logical["width"]
-            y = logical["y"]
-
-        local_x = x - logical["x"]
-        local_y = y - logical["y"]
-        left = max(
-            _CONTROLLER_EDGE_GAP,
-            min(
-                local_x - _CONTROLLER_WIDTH + 16,
-                logical["width"] - _CONTROLLER_WIDTH - _CONTROLLER_EDGE_GAP,
-            ),
-        )
-        top = max(_CONTROLLER_EDGE_GAP, local_y + _CONTROLLER_BELOW_ICON)
-        window_id = target["id"]
-        for request in (
-            {
-                "Action": {
-                    "MoveWindowToMonitor": {
-                        "id": window_id,
-                        "output": output_name,
-                    }
-                }
-            },
-            {"Action": {"MoveWindowToFloating": {"id": window_id}}},
-            {
-                "Action": {
-                    "MoveFloatingWindow": {
-                        "id": window_id,
-                        "x": {"SetFixed": float(left)},
-                        "y": {"SetFixed": float(top)},
-                    }
-                }
-            },
-        ):
-            _niri_request(request)
-    except (OSError, ValueError, TypeError, KeyError):
-        pass
-    return True
 
 
 def _described_pin(response: object, uri: str) -> dict[str, object] | None:
@@ -469,7 +372,6 @@ class DesktopApplication(Adw.Application):
             flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
         )
         self._worker = _Worker()
-        self._window = None
         self._controller_window = None
         self._controller_list = None
         self._controller_message = None
@@ -480,7 +382,7 @@ class DesktopApplication(Adw.Application):
         self._controller_focus = None
         self._controller_add = None
         self._controller_poll = 0
-        self._controller_anchor: tuple[int, int, int] | None = None
+        self._controller_layer_shell = False
         self._controller_header = None
         self._controller_stack = None
         self._controller_close_on_blur = False
@@ -497,6 +399,8 @@ class DesktopApplication(Adw.Application):
         self._add_enabled = None
         self._add_remote_delete = None
         self._add_message = None
+        self._settings_page = None
+        self._settings_back = None
         self._remove_window = None
         self._remove_entry = None
         self._remove_message = None
@@ -568,47 +472,30 @@ class DesktopApplication(Adw.Application):
         Gio.Application.do_dbus_unregister(self, connection, object_path)
 
     def do_activate(self) -> None:
-        if self._window is None:
+        if self._settings_page is None:
             self._build_window()
             self._message.set_text("Select a Profile.")
+        self._controller_stack.set_visible_child_name("libraries")
         self._present_controller(False)
 
     def _present_controller(self, from_status_icon: bool) -> None:
         if self._controller_window is None:
             self._build_controller()
         self._controller_close_on_blur = from_status_icon
-        self._controller_was_active = False
+        self._controller_was_active = self._controller_window.is_active()
         self._controller_window.set_decorated(not from_status_icon)
         self._controller_header.set_visible(not from_status_icon)
-        self._controller_window.set_opacity(
-            0 if from_status_icon and "NIRI_SOCKET" in os.environ else 1
-        )
+        if self._controller_layer_shell:
+            Gtk4LayerShell.set_keyboard_mode(
+                self._controller_window,
+                Gtk4LayerShell.KeyboardMode.EXCLUSIVE,
+            )
         self._controller_window.present()
         if self._controller_focus is not None:
             self._controller_focus.grab_focus()
 
     def _open_controller(self, x: int | None, y: int | None) -> None:
         self._present_controller(x is not None and y is not None)
-        if x is None or y is None:
-            return
-        self._controller_anchor = (x, y, 0)
-        GLib.timeout_add(50, self._place_controller)
-
-    def _place_controller(self) -> bool:
-        if self._controller_anchor is None:
-            return False
-        x, y, attempt = self._controller_anchor
-        if _place_controller_on_niri(x, y) or attempt == 9:
-            self._controller_anchor = None
-            if "NIRI_SOCKET" in os.environ:
-                GLib.timeout_add(_NIRI_REVEAL_DELAY_MS, self._reveal_controller)
-            return False
-        self._controller_anchor = (x, y, attempt + 1)
-        return True
-
-    def _reveal_controller(self) -> bool:
-        self._controller_window.set_opacity(1)
-        return False
 
     def do_command_line(self, command_line) -> int:
         arguments = list(command_line.get_arguments())[1:]
@@ -683,6 +570,31 @@ class DesktopApplication(Adw.Application):
         )
         self._controller_window.set_hide_on_close(True)
         self._controller_window.set_resizable(False)
+        self._controller_layer_shell = Gtk4LayerShell.is_supported()
+        if self._controller_layer_shell:
+            Gtk4LayerShell.init_for_window(self._controller_window)
+            Gtk4LayerShell.set_namespace(
+                self._controller_window, "immich-on-demand-controller"
+            )
+            Gtk4LayerShell.set_layer(
+                self._controller_window, Gtk4LayerShell.Layer.TOP
+            )
+            Gtk4LayerShell.set_anchor(
+                self._controller_window, Gtk4LayerShell.Edge.TOP, True
+            )
+            Gtk4LayerShell.set_anchor(
+                self._controller_window, Gtk4LayerShell.Edge.RIGHT, True
+            )
+            Gtk4LayerShell.set_margin(
+                self._controller_window,
+                Gtk4LayerShell.Edge.TOP,
+                _CONTROLLER_EDGE_GAP,
+            )
+            Gtk4LayerShell.set_margin(
+                self._controller_window,
+                Gtk4LayerShell.Edge.RIGHT,
+                _CONTROLLER_EDGE_GAP,
+            )
         self._controller_window.connect(
             "notify::is-active", self._controller_active_changed
         )
@@ -732,6 +644,10 @@ class DesktopApplication(Adw.Application):
     def _controller_active_changed(self, window, _property) -> None:
         if window.is_active():
             self._controller_was_active = True
+            if self._controller_layer_shell:
+                Gtk4LayerShell.set_keyboard_mode(
+                    window, Gtk4LayerShell.KeyboardMode.ON_DEMAND
+                )
         elif (
             self._controller_close_on_blur
             and self._controller_was_active
@@ -970,13 +886,17 @@ class DesktopApplication(Adw.Application):
         )
 
     def _open_settings(self, profile: Profile) -> None:
-        if self._window is None:
+        if self._settings_page is None:
             self._build_window()
         if not self._choose_profile(profile):
             if self._controller_message is not None:
                 self._controller_message.set_text("Profile is not available.")
             return
-        self._window.present()
+        self._controller_stack.set_visible_child_name("settings")
+        self._present_controller(self._controller_close_on_blur)
+
+    def _close_settings(self, _button=None) -> None:
+        self._controller_stack.set_visible_child_name("libraries")
 
     def _open_uploads(self, profile: Profile) -> None:
         self._open_settings(profile)
@@ -1245,14 +1165,17 @@ class DesktopApplication(Adw.Application):
         self._notified_attention = attention
 
     def _build_window(self) -> None:
-        self._window = Adw.ApplicationWindow(
-            application=self,
-            title="Immich On-Demand",
-            default_width=560,
-        )
-        self._window.set_hide_on_close(True)
+        if self._controller_window is None:
+            self._build_controller()
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        content.append(Adw.HeaderBar())
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self._settings_back = _icon_button(
+            "go-previous-symbolic", "Back to Libraries"
+        )
+        _css(self._settings_back, "flat", "circular")
+        self._settings_back.connect("clicked", self._close_settings)
+        toolbar.append(self._settings_back)
+        content.append(toolbar)
         grid = Gtk.Grid(
             column_spacing=12,
             row_spacing=8,
@@ -1261,7 +1184,14 @@ class DesktopApplication(Adw.Application):
             margin_start=12,
             margin_end=12,
         )
-        content.append(grid)
+        scroll = Gtk.ScrolledWindow(
+            vexpand=True,
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            max_content_height=600,
+            propagate_natural_height=True,
+        )
+        scroll.set_child(grid)
+        content.append(scroll)
 
         try:
             self._profiles = profiles()
@@ -1372,7 +1302,8 @@ class DesktopApplication(Adw.Application):
         self._save_button.connect("clicked", self._save_settings)
         self._profile_controls.append(self._save_button)
         grid.attach(self._save_button, 1, len(fields) + 10, 1, 1)
-        self._window.set_content(content)
+        self._settings_page = content
+        self._controller_stack.add_named(content, "settings")
         self._set_profile_controls_sensitive(False)
 
     def _set_profile_controls_sensitive(self, sensitive: bool) -> None:

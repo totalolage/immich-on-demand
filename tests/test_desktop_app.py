@@ -1,6 +1,5 @@
 from contextlib import contextmanager
 import importlib
-from io import BytesIO
 from pathlib import Path
 import queue
 import sys
@@ -129,7 +128,6 @@ class _ApplicationWindow:
         self.hide_on_close = False
         self.resizable = True
         self.decorated = True
-        self.opacity = 1.0
         self.active = False
         self.callbacks = {}
 
@@ -155,9 +153,6 @@ class _ApplicationWindow:
 
     def set_decorated(self, value: bool) -> None:
         self.decorated = value
-
-    def set_opacity(self, value: float) -> None:
-        self.opacity = value
 
     def is_active(self) -> bool:
         return self.active
@@ -382,9 +377,49 @@ class _FileDialog:
         return result
 
 
+class _LayerShell:
+    calls: list[tuple[object, ...]] = []
+    supported = True
+    Edge = types.SimpleNamespace(TOP="top", RIGHT="right")
+    Layer = types.SimpleNamespace(TOP="top")
+    KeyboardMode = types.SimpleNamespace(
+        EXCLUSIVE="exclusive", ON_DEMAND="on-demand"
+    )
+
+    @classmethod
+    def is_supported(cls) -> bool:
+        return cls.supported
+
+    @classmethod
+    def init_for_window(cls, window) -> None:
+        cls.calls.append(("init", window))
+
+    @classmethod
+    def set_namespace(cls, window, namespace: str) -> None:
+        cls.calls.append(("namespace", window, namespace))
+
+    @classmethod
+    def set_layer(cls, window, layer) -> None:
+        cls.calls.append(("layer", window, layer))
+
+    @classmethod
+    def set_anchor(cls, window, edge, anchored: bool) -> None:
+        cls.calls.append(("anchor", window, edge, anchored))
+
+    @classmethod
+    def set_margin(cls, window, edge, margin: int) -> None:
+        cls.calls.append(("margin", window, edge, margin))
+
+    @classmethod
+    def set_keyboard_mode(cls, window, mode) -> None:
+        cls.calls.append(("keyboard", window, mode))
+
+
 def _load_desktop_app():
     idle = _IdleQueue()
     _Application.run_calls.clear()
+    _LayerShell.calls.clear()
+    _LayerShell.supported = True
     gi = types.ModuleType("gi")
     repository = types.ModuleType("gi.repository")
     gi.require_version = lambda _namespace, _version: None
@@ -432,9 +467,13 @@ def _load_desktop_app():
     repository.Pango = types.SimpleNamespace(
         EllipsizeMode=types.SimpleNamespace(END=3)
     )
+    repository.Gtk4LayerShell = _LayerShell
     gi.repository = repository
     sys.modules.pop("immich_on_demand.desktop_app", None)
-    with mock.patch.dict(sys.modules, {"gi": gi, "gi.repository": repository}):
+    with (
+        mock.patch("ctypes.CDLL"),
+        mock.patch.dict(sys.modules, {"gi": gi, "gi.repository": repository}),
+    ):
         module = importlib.import_module("immich_on_demand.desktop_app")
     return module, idle
 
@@ -535,147 +574,45 @@ class DesktopApplicationTests(unittest.TestCase):
         )
         icon.close.assert_called_once_with()
 
-    def test_niri_ipc_sends_one_bounded_json_request(self) -> None:
+    def test_status_controller_is_anchored_before_mapping_and_takes_focus(self) -> None:
         module, _idle = _load_desktop_app()
-        connection = mock.MagicMock()
-        connection.makefile.return_value = BytesIO(b'{"Ok":{"Windows":[]}}\n')
-        context = mock.MagicMock()
-        context.__enter__.return_value = connection
-        with (
-            mock.patch.dict(module.os.environ, {"NIRI_SOCKET": "/run/user/1/niri"}),
-            mock.patch.object(module.socket, "socket", return_value=context),
-        ):
-            self.assertEqual(module._niri_request("Windows"), {"Windows": []})
-        connection.connect.assert_called_once_with("/run/user/1/niri")
-        connection.sendall.assert_called_once_with(b'"Windows"\n')
+        application = module.DesktopApplication()
+        application._open_controller(1900, 16)
 
-    def test_status_icon_places_the_fixed_controller_below_it_on_niri(self) -> None:
-        module, idle = _load_desktop_app()
-        responses = [
-            {
-                "Windows": [
-                    {
-                        "id": 41,
-                        "title": "Libraries",
-                        "app_id": "net.kalny.ImmichOnDemand",
-                        "pid": 1234,
-                    }
-                ]
-            },
-            {
-                "Outputs": {
-                    "eDP-1": {
-                        "logical": {
-                            "x": 0,
-                            "y": 0,
-                            "width": 1920,
-                            "height": 1080,
-                        }
-                    }
-                }
-            },
-            "Handled",
-            "Handled",
-            "Handled",
-        ]
-        with (
-            mock.patch.dict(module.os.environ, {"NIRI_SOCKET": "/run/user/1/niri"}),
-            mock.patch.object(module, "_niri_request", side_effect=responses) as request,
-            mock.patch.object(module, "profiles", return_value=()),
-        ):
-            application = module.DesktopApplication()
-            application.do_startup()
-            idle.run_next()
-            application._open_controller(1900, 16)
-            idle.run_next()
-
-        self.assertFalse(application._controller_window.resizable)
-        self.assertEqual(application._controller_window.properties["title"], "Libraries")
+        window = application._controller_window
         self.assertEqual(
-            [call.args[0] for call in request.call_args_list],
+            module.Gtk4LayerShell.calls[:6],
             [
-                "Windows",
-                "Outputs",
-                {"Action": {"MoveWindowToMonitor": {"id": 41, "output": "eDP-1"}}},
-                {"Action": {"MoveWindowToFloating": {"id": 41}}},
-                {
-                    "Action": {
-                        "MoveFloatingWindow": {
-                            "id": 41,
-                            "x": {"SetFixed": 1392.0},
-                            "y": {"SetFixed": 40.0},
-                        }
-                    }
-                },
+                ("init", window),
+                ("namespace", window, "immich-on-demand-controller"),
+                ("layer", window, "top"),
+                ("anchor", window, "top", True),
+                ("anchor", window, "right", True),
+                ("margin", window, "top", 8),
             ],
+        )
+        self.assertIn(("margin", window, "right", 8), module.Gtk4LayerShell.calls)
+        self.assertEqual(
+            module.Gtk4LayerShell.calls[-1],
+            ("keyboard", window, "exclusive"),
+        )
+        self.assertEqual(window.present_count, 1)
+        self.assertEqual(application._controller_focus.focus_count, 1)
+
+        window.set_active(True)
+        self.assertEqual(
+            module.Gtk4LayerShell.calls[-1],
+            ("keyboard", window, "on-demand"),
         )
         application.do_shutdown()
 
-    def test_status_icon_uses_the_focused_output_when_coordinates_are_missing(self) -> None:
-        module, _idle = _load_desktop_app()
-        output = {
-            "name": "eDP-1",
-            "logical": {
-                "x": 0,
-                "y": 0,
-                "width": 1920,
-                "height": 1080,
-            },
-        }
-        responses = [
-            {
-                "Windows": [
-                    {
-                        "id": 41,
-                        "title": "Libraries",
-                        "app_id": "net.kalny.ImmichOnDemand",
-                        "pid": None,
-                    }
-                ]
-            },
-            {"Outputs": {"eDP-1": output}},
-            {"FocusedOutput": output},
-            "Handled",
-            "Handled",
-            "Handled",
-        ]
-        with (
-            mock.patch.dict(module.os.environ, {"NIRI_SOCKET": "/run/user/1/niri"}),
-            mock.patch.object(module, "_niri_request", side_effect=responses) as request,
-        ):
-            self.assertTrue(module._place_controller_on_niri(0, 0))
-
-        self.assertEqual(
-            [call.args[0] for call in request.call_args_list],
-            [
-                "Windows",
-                "Outputs",
-                "FocusedOutput",
-                {"Action": {"MoveWindowToMonitor": {"id": 41, "output": "eDP-1"}}},
-                {"Action": {"MoveWindowToFloating": {"id": 41}}},
-                {
-                    "Action": {
-                        "MoveFloatingWindow": {
-                            "id": 41,
-                            "x": {"SetFixed": 1392.0},
-                            "y": {"SetFixed": 24.0},
-                        }
-                    }
-                },
-            ],
-        )
-
     def test_status_controller_is_undecorated_and_closes_on_focus_loss(self) -> None:
         module, idle = _load_desktop_app()
-        with (
-            mock.patch.object(module, "profiles", return_value=()),
-            mock.patch.object(module, "_place_controller_on_niri", return_value=True),
-        ):
+        with mock.patch.object(module, "profiles", return_value=()):
             application = module.DesktopApplication()
             application.do_startup()
             idle.run_next()
             application._open_controller(1900, 16)
-            idle.run_next()
 
         self.assertFalse(application._controller_window.decorated)
         self.assertFalse(application._controller_header.visible)
@@ -691,25 +628,17 @@ class DesktopApplicationTests(unittest.TestCase):
         application._controller_window.set_active(False)
         self.assertTrue(application._controller_window.closed)
 
+        application._open_controller(1900, 16)
+        self.assertFalse(application._controller_window.closed)
+        self.assertEqual(application._controller_window.present_count, 2)
+        self.assertEqual(
+            module.Gtk4LayerShell.calls[-1],
+            ("keyboard", application._controller_window, "exclusive"),
+        )
+
         application.do_activate()
         self.assertTrue(application._controller_window.decorated)
         self.assertTrue(application._controller_header.visible)
-        application.do_shutdown()
-
-    def test_status_controller_is_revealed_only_after_niri_placement(self) -> None:
-        module, idle = _load_desktop_app()
-        with (
-            mock.patch.dict(module.os.environ, {"NIRI_SOCKET": "/run/user/1/niri"}),
-            mock.patch.object(module, "_place_controller_on_niri", return_value=True),
-        ):
-            application = module.DesktopApplication()
-            application._open_controller(0, 0)
-            self.assertEqual(application._controller_window.opacity, 0)
-            idle.run_next()
-            self.assertEqual(application._controller_window.opacity, 0)
-            idle.run_next()
-
-        self.assertEqual(application._controller_window.opacity, 1)
         application.do_shutdown()
 
     def test_status_icon_can_open_profiles_before_the_settings_window(self) -> None:
@@ -724,7 +653,6 @@ class DesktopApplicationTests(unittest.TestCase):
         with (
             mock.patch.object(module, "profiles", return_value=(home,)),
             mock.patch.object(module, "inspect_profile", return_value=view),
-            mock.patch.object(module, "_place_controller_on_niri", return_value=True),
         ):
             application = module.DesktopApplication()
             application.do_startup()
@@ -824,7 +752,7 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertIn("dim-label", buttons[0].css_classes)
         application.do_shutdown()
 
-    def test_controller_settings_builds_and_selects_the_settings_window(self) -> None:
+    def test_controller_settings_uses_the_existing_window_and_back_navigation(self) -> None:
         module, _idle = _load_desktop_app()
         home = _profile("home")
         with (
@@ -834,9 +762,12 @@ class DesktopApplicationTests(unittest.TestCase):
             application = module.DesktopApplication()
             application._open_settings(home)
 
-        self.assertEqual(application._window.present_count, 1)
+        self.assertEqual(application._controller_window.present_count, 1)
+        self.assertEqual(application._controller_stack.visible_name, "settings")
         self.assertEqual(application._profile_selector.get_selected(), 1)
         select.assert_called_once_with(home)
+        application._settings_back.click()
+        self.assertEqual(application._controller_stack.visible_name, "libraries")
         application.do_shutdown()
 
     def test_disabled_and_transitioning_profiles_color_the_power_control(self) -> None:
@@ -1485,7 +1416,6 @@ class DesktopApplicationTests(unittest.TestCase):
             0,
         )
         self.assertIsNone(application._controller_window)
-        self.assertIsNone(application._window)
         application.do_shutdown()
 
     def test_stale_relay_does_not_switch_the_visible_profile(self) -> None:

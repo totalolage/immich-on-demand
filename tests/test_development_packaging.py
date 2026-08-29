@@ -18,6 +18,7 @@ class DevelopmentPackagingTests(unittest.TestCase):
         self.assertIn("b2sums=('SKIP')", package)
         for dependency in (
             "gtk4",
+            "gtk4-layer-shell",
             "hicolor-icon-theme",
             "libadwaita",
             "libsecret",

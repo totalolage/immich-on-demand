@@ -21,6 +21,7 @@ class DebianPackagingTests(unittest.TestCase):
         for dependency in (
             "gir1.2-adw-1",
             "gir1.2-gtk-4.0",
+            "gir1.2-gtk4layershell-1.0",
             "gir1.2-nautilus-4.1",
             "fuse3",
             "gnome-keyring",
