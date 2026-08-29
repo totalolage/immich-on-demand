@@ -83,12 +83,17 @@ class _LifecycleVirtual:
         application.lifecycle_calls.append(self.name)
 
 
-class _Application:
-    run_calls: list[list[str]] = []
-    do_startup = _LifecycleVirtual("startup")
-    do_shutdown = _LifecycleVirtual("shutdown")
+class _GioApplication:
+    do_startup = _LifecycleVirtual("gio-startup")
+    do_shutdown = _LifecycleVirtual("gio-shutdown")
     do_dbus_register = _RegisterVirtual()
     do_dbus_unregister = _UnregisterVirtual()
+
+
+class _Application(_GioApplication):
+    run_calls: list[list[str]] = []
+    do_startup = _LifecycleVirtual("adw-startup")
+    do_shutdown = _LifecycleVirtual("adw-shutdown")
 
     def __init__(self, **properties) -> None:
         self.properties = properties
@@ -332,7 +337,7 @@ def _load_desktop_app():
         HeaderBar=_Container,
     )
     repository.Gio = types.SimpleNamespace(
-        Application=_Application,
+        Application=_GioApplication,
         ApplicationFlags=types.SimpleNamespace(HANDLES_COMMAND_LINE=1),
         SimpleAction=_SimpleAction,
     )
@@ -438,7 +443,10 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertIsNone(application._controller_window)
         self.assertEqual(application._controller_poll, 9)
         application.do_shutdown()
-        self.assertEqual(application.lifecycle_calls, ["startup", "shutdown"])
+        self.assertEqual(
+            application.lifecycle_calls,
+            ["adw-startup", "adw-shutdown"],
+        )
 
     def test_dbus_virtuals_call_the_unbound_gi_base_with_self(self) -> None:
         module, _idle = _load_desktop_app()
