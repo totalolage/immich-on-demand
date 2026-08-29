@@ -574,7 +574,7 @@ class DesktopApplicationTests(unittest.TestCase):
         )
         icon.close.assert_called_once_with()
 
-    def test_status_controller_is_anchored_before_mapping_and_takes_focus(self) -> None:
+    def test_status_controller_uses_niri_on_demand_focus_without_switching(self) -> None:
         module, _idle = _load_desktop_app()
         application = module.DesktopApplication()
         application._open_controller(1900, 16)
@@ -594,16 +594,14 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertIn(("margin", window, "right", 8), module.Gtk4LayerShell.calls)
         self.assertEqual(
             module.Gtk4LayerShell.calls[-1],
-            ("keyboard", window, "exclusive"),
+            ("keyboard", window, "on-demand"),
         )
         self.assertEqual(window.present_count, 1)
         self.assertEqual(application._controller_focus.focus_count, 1)
 
+        calls = list(module.Gtk4LayerShell.calls)
         window.set_active(True)
-        self.assertEqual(
-            module.Gtk4LayerShell.calls[-1],
-            ("keyboard", window, "on-demand"),
-        )
+        self.assertEqual(module.Gtk4LayerShell.calls, calls)
         application.do_shutdown()
 
     def test_status_controller_is_undecorated_and_closes_on_focus_loss(self) -> None:
@@ -633,7 +631,7 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertEqual(application._controller_window.present_count, 2)
         self.assertEqual(
             module.Gtk4LayerShell.calls[-1],
-            ("keyboard", application._controller_window, "exclusive"),
+            ("keyboard", application._controller_window, "on-demand"),
         )
 
         application.do_activate()

@@ -54,7 +54,7 @@ Use `GApplication.send_notification()` for the agreed blocked-drain notification
 
 ## Focus, accessibility, and placement
 
-- `Activate` requests exclusive keyboard focus before presenting the already-anchored surface, focuses the first actionable row, then changes to on-demand focus after activation so an outside click can dismiss it. These keyboard modes are part of GTK4 Layer Shell's public API. [[keyboard modes](https://github.com/wmww/gtk4-layer-shell/blob/main/include/gtk4-layer-shell.h)]
+- `Activate` maps the already-anchored surface with on-demand keyboard focus and focuses the first actionable row. Niri focuses a newly mapped on-demand layer surface, then clears that focus when another surface is clicked, which gives the controller its initial focus and focus-loss dismissal without changing keyboard mode after mapping. [[Niri layer-shell focus](https://github.com/niri-wm/niri/blob/v26.04/src/handlers/layer_shell.rs#L165-L183)] [[keyboard modes](https://github.com/wmww/gtk4-layer-shell/blob/main/include/gtk4-layer-shell.h)]
 - The controller is one GTK 4/libadwaita surface. Status-icon activation hides its chrome and dismisses it on focus loss; launcher activation retains ordinary decorations. Libraries, Add, and per-Library Settings are pages in that same window. GTK supplies Tab traversal, accessible names, roles, theme colors, scaling, and screen-reader integration.
 - Escape and the window close control dismiss the controller without releasing the application's resident hold. Quit is the only UI action that terminates the process.
 - Repeated activation presents the existing controller window rather than creating another one.

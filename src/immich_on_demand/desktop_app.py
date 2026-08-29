@@ -488,7 +488,7 @@ class DesktopApplication(Adw.Application):
         if self._controller_layer_shell:
             Gtk4LayerShell.set_keyboard_mode(
                 self._controller_window,
-                Gtk4LayerShell.KeyboardMode.EXCLUSIVE,
+                Gtk4LayerShell.KeyboardMode.ON_DEMAND,
             )
         self._controller_window.present()
         if self._controller_focus is not None:
@@ -644,10 +644,6 @@ class DesktopApplication(Adw.Application):
     def _controller_active_changed(self, window, _property) -> None:
         if window.is_active():
             self._controller_was_active = True
-            if self._controller_layer_shell:
-                Gtk4LayerShell.set_keyboard_mode(
-                    window, Gtk4LayerShell.KeyboardMode.ON_DEMAND
-                )
         elif (
             self._controller_close_on_blur
             and self._controller_was_active
