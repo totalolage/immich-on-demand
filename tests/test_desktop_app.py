@@ -1231,6 +1231,7 @@ class DesktopApplicationTests(unittest.TestCase):
             application._entries["mutation_key"].get_placeholder_text(),
             "••••••••",
         )
+        self.assertEqual(application._controller_stack.visible_name, "libraries")
         application.do_shutdown()
 
     def test_settings_failure_is_shown_beside_save_without_details(self) -> None:
@@ -1250,6 +1251,7 @@ class DesktopApplicationTests(unittest.TestCase):
         )
         self.assertIn("error", application._save_message.css_classes)
         self.assertNotIn("api-key", application._save_message.get_text())
+        self.assertEqual(application._controller_stack.visible_name, "settings")
         application.do_shutdown()
 
     def test_stale_action_completion_cannot_change_new_profile(self) -> None:

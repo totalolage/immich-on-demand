@@ -1504,6 +1504,8 @@ class DesktopApplication(Adw.Application):
             ):
                 if purpose in replacements:
                     self._entries[name].set_placeholder_text(_STORED_KEY_MASK)
+            self._close_settings()
+            self._refresh_controller()
         return False
 
     def _refresh_uploads(self, _button=None) -> None:
