@@ -155,7 +155,7 @@ class _ApplicationWindow:
     def set_decorated(self, value: bool) -> None:
         self.decorated = value
 
-    def get_is_active(self) -> bool:
+    def is_active(self) -> bool:
         return self.active
 
     def set_active(self, value: bool) -> None:
@@ -629,6 +629,30 @@ class DesktopApplicationTests(unittest.TestCase):
         application.do_activate()
         self.assertTrue(application._controller_window.decorated)
         self.assertTrue(application._controller_header.visible)
+        application.do_shutdown()
+
+    def test_status_icon_can_open_profiles_before_the_settings_window(self) -> None:
+        module, idle = _load_desktop_app()
+        home = _profile("home")
+        view = module.ProfileView(
+            home,
+            Path("/mnt/home"),
+            "https://home.example.test",
+            module.ProfileState.MOUNTED,
+        )
+        with (
+            mock.patch.object(module, "profiles", return_value=(home,)),
+            mock.patch.object(module, "inspect_profile", return_value=view),
+            mock.patch.object(module, "_place_controller_on_niri", return_value=True),
+        ):
+            application = module.DesktopApplication()
+            application.do_startup()
+            idle.run_next()
+            self.assertIsNone(application._profile_selector)
+            application._open_controller(1900, 16)
+
+        self.assertEqual(len(application._controller_rows), 1)
+        self.assertEqual(application._controller_message.get_text(), "")
         application.do_shutdown()
 
     def test_controller_renders_path_url_state_and_actions_for_each_profile(self) -> None:

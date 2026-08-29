@@ -704,7 +704,7 @@ class DesktopApplication(Adw.Application):
             self._render_controller(self._controller_views)
 
     def _controller_active_changed(self, window, _property) -> None:
-        if window.get_is_active():
+        if window.is_active():
             self._controller_was_active = True
         elif (
             self._controller_close_on_blur
@@ -786,13 +786,14 @@ class DesktopApplication(Adw.Application):
         available = tuple(view.profile for view in result)
         if available != self._profiles:
             self._profiles = available
-            model = Gtk.StringList.new(
-                ["Select a Profile", *(profile.id for profile in available)]
-            )
-            if hasattr(self._profile_selector, "set_model"):
-                self._profile_selector.set_model(model)
-            else:
-                self._profile_selector.model = model
+            if self._profile_selector is not None:
+                model = Gtk.StringList.new(
+                    ["Select a Profile", *(profile.id for profile in available)]
+                )
+                if hasattr(self._profile_selector, "set_model"):
+                    self._profile_selector.set_model(model)
+                else:
+                    self._profile_selector.model = model
         self._clear_box(self._controller_list)
         self._controller_rows.clear()
         self._controller_focus = None
