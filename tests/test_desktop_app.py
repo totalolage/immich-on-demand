@@ -8,7 +8,7 @@ import types
 import unittest
 from unittest import mock
 
-from immich_on_demand.profiles import Profile
+from immich_on_demand.profiles import Profile, ProfileLifecycle
 from immich_on_demand.settings import Settings
 
 
@@ -256,12 +256,16 @@ class _Label:
     def __init__(self, **properties) -> None:
         self.properties = properties
         self._text = properties.get("label", "")
+        self.css_classes: list[str] = []
 
     def get_text(self) -> str:
         return self._text
 
     def set_text(self, text: str) -> None:
         self._text = text
+
+    def set_css_classes(self, classes: list[str]) -> None:
+        self.css_classes = classes
 
     def set_mnemonic_widget(self, widget) -> None:
         self.properties["mnemonic_widget"] = widget
@@ -814,6 +818,11 @@ class DesktopApplicationTests(unittest.TestCase):
             application._settings_page.children[0].children[-1],
             application._save_button,
         )
+        self.assertIs(
+            application._settings_page.children[0].children[-2],
+            application._save_message,
+        )
+        self.assertIn("suggested-action", application._save_button.css_classes)
         select.assert_called_once_with(home)
         application._settings_back.click()
         self.assertEqual(application._controller_stack.visible_name, "libraries")
@@ -1186,6 +1195,11 @@ class DesktopApplicationTests(unittest.TestCase):
         application._entries["read_only_key"].set_text("read-secret")
         application._entries["mutation_key"].set_text("mutation-secret")
         with (
+            mock.patch.object(
+                module,
+                "read_profile_lifecycle",
+                return_value=ProfileLifecycle.DISABLED,
+            ),
             mock.patch.object(module, "manage_profile", side_effect=manage),
             mock.patch.object(module, "save", side_effect=persist),
             mock.patch.object(module, "store_api_key", side_effect=store),
@@ -1212,7 +1226,31 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertTrue(
             all(thread != threading.get_ident() for thread in worker_threads)
         )
-        self.assertEqual(application._message.get_text(), "Settings saved.")
+        self.assertEqual(application._save_message.get_text(), "Settings saved.")
+        self.assertIn("success", application._save_message.css_classes)
+        application.do_shutdown()
+
+    def test_running_profile_explains_why_settings_cannot_be_saved(self) -> None:
+        module, idle = _load_desktop_app()
+        profile = _profile("home")
+        application = _selected_application(module, idle, profile, _settings())
+
+        with (
+            mock.patch.object(
+                module,
+                "read_profile_lifecycle",
+                return_value=ProfileLifecycle.ENABLED,
+            ),
+            mock.patch.object(module, "manage_profile") as manage,
+        ):
+            application._save_button.click()
+
+        manage.assert_not_called()
+        self.assertEqual(
+            application._save_message.get_text(),
+            "Disable Library before saving.",
+        )
+        self.assertIn("error", application._save_message.css_classes)
         application.do_shutdown()
 
     def test_key_failure_occurs_after_config_save_and_is_sanitized(self) -> None:
@@ -1234,6 +1272,11 @@ class DesktopApplicationTests(unittest.TestCase):
 
         application._entries["read_only_key"].set_text("replacement")
         with (
+            mock.patch.object(
+                module,
+                "read_profile_lifecycle",
+                return_value=ProfileLifecycle.DISABLED,
+            ),
             mock.patch.object(module, "manage_profile", side_effect=manage),
             mock.patch.object(module, "save", side_effect=persist),
             mock.patch.object(module, "store_api_key", side_effect=fail_store),
@@ -1242,8 +1285,11 @@ class DesktopApplicationTests(unittest.TestCase):
             idle.run_next()
 
         self.assertEqual(events, ["save", "key"])
-        self.assertEqual(application._message.get_text(), "Could not save settings.")
-        self.assertNotIn("api-key", application._message.get_text())
+        self.assertEqual(
+            application._save_message.get_text(), "Could not save settings."
+        )
+        self.assertIn("error", application._save_message.css_classes)
+        self.assertNotIn("api-key", application._save_message.get_text())
         application.do_shutdown()
 
     def test_stale_action_completion_cannot_change_new_profile(self) -> None:

@@ -27,7 +27,14 @@ from .controller import (
     retry_profile,
 )
 from .desktop import run_action
-from .profiles import Profile, manage_profile, profiles, select_profile
+from .profiles import (
+    Profile,
+    ProfileLifecycle,
+    manage_profile,
+    profiles,
+    read_profile_lifecycle,
+    select_profile,
+)
 from .settings import Settings, load, save, store_api_key
 
 gi.require_version("Adw", "1")
@@ -423,6 +430,7 @@ class DesktopApplication(Adw.Application):
         self._cancel_upload_button = None
         self._message = None
         self._save_button = None
+        self._save_message = None
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
@@ -1185,7 +1193,11 @@ class DesktopApplication(Adw.Application):
         self._settings_back.connect("clicked", self._close_settings)
         toolbar.append(self._settings_back)
         toolbar.append(Gtk.Box(hexpand=True))
+        self._save_message = Gtk.Label(label="", xalign=1)
+        _css(self._save_message, "caption")
+        toolbar.append(self._save_message)
         self._save_button = Gtk.Button(label="Save Settings")
+        _css(self._save_button, "suggested-action")
         self._save_button.connect("clicked", self._save_settings)
         self._profile_controls.append(self._save_button)
         toolbar.append(self._save_button)
@@ -1359,6 +1371,7 @@ class DesktopApplication(Adw.Application):
         self._profile_generation += 1
         generation = self._profile_generation
         self._profile = profile
+        self._save_feedback("")
         self._clear_profile_form()
         self._set_profile_controls_sensitive(False)
         if profile is None:
@@ -1429,12 +1442,21 @@ class DesktopApplication(Adw.Application):
     def _save_settings(self, _button) -> None:
         captured = self._capture_profile()
         if captured is None:
+            self._save_feedback("Select a Profile.", "error")
             return
         profile, generation = captured
         try:
+            lifecycle = read_profile_lifecycle(profile)
+        except Exception:
+            self._save_feedback("Could not check Library state.", "error")
+            return
+        if lifecycle is not ProfileLifecycle.DISABLED:
+            self._save_feedback("Disable Library before saving.", "error")
+            return
+        try:
             settings = self._settings_from_form()
         except (TypeError, ValueError):
-            self._message.set_text("Settings are invalid.")
+            self._save_feedback("Settings are invalid.", "error")
             return
         read_only_key = self._entries["read_only_key"].get_text()
         mutation_key = self._entries["mutation_key"].get_text()
@@ -1464,11 +1486,17 @@ class DesktopApplication(Adw.Application):
                 profile, generation, success, result
             ),
         ):
-            self._message.set_text("Desktop worker is busy.")
+            self._save_feedback("Desktop worker is busy.", "error")
             return
         self._entries["read_only_key"].set_text("")
         self._entries["mutation_key"].set_text("")
-        self._message.set_text("Saving settings.")
+        self._save_feedback("Saving…", "dim-label")
+
+    def _save_feedback(self, message: str, style: str | None = None) -> None:
+        if self._save_message is None:
+            return
+        self._save_message.set_text(message)
+        _css(self._save_message, "caption", *((style,) if style else ()))
 
     def _finish_save(
         self,
@@ -1479,8 +1507,9 @@ class DesktopApplication(Adw.Application):
     ) -> bool:
         if not self._is_current(profile, generation):
             return False
-        self._message.set_text(
-            "Settings saved." if success else "Could not save settings."
+        self._save_feedback(
+            "Settings saved." if success else "Could not save settings.",
+            "success" if success else "error",
         )
         return False
 
