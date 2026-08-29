@@ -379,7 +379,6 @@ class DesktopApplication(Adw.Application):
         self._controller_views: tuple[ProfileView, ...] = ()
         self._controller_loaded = False
         self._controller_refresh_pending = False
-        self._controller_focus = None
         self._controller_focus_tracker = None
         self._controller_add = None
         self._controller_poll = 0
@@ -388,7 +387,6 @@ class DesktopApplication(Adw.Application):
         self._controller_stack = None
         self._controller_close_on_blur = False
         self._controller_was_active = False
-        self._controller_ignore_blur = False
         self._notified_attention: set[str] = set()
         self._reconciled: set[str] = set()
         self._status_icon = None
@@ -402,6 +400,7 @@ class DesktopApplication(Adw.Application):
         self._add_message = None
         self._settings_page = None
         self._settings_back = None
+        self._settings_mount_choose = None
         self._remove_window = None
         self._remove_entry = None
         self._remove_message = None
@@ -495,8 +494,6 @@ class DesktopApplication(Adw.Application):
                 Gtk4LayerShell.KeyboardMode.ON_DEMAND,
             )
         self._controller_window.present()
-        if self._controller_focus is not None:
-            self._controller_focus.grab_focus()
 
     def _open_controller(self, x: int | None, y: int | None) -> None:
         self._present_controller(x is not None and y is not None)
@@ -637,7 +634,6 @@ class DesktopApplication(Adw.Application):
         self._controller_stack.add_named(overview, "libraries")
         content.append(self._controller_stack)
         self._controller_add = add
-        self._controller_focus = add
         self._controller_focus_tracker = Gtk.EventControllerFocus()
         self._controller_focus_tracker.connect(
             "enter", self._controller_focus_entered
@@ -652,16 +648,14 @@ class DesktopApplication(Adw.Application):
 
     def _controller_focus_entered(self, _controller) -> None:
         self._controller_was_active = True
-        self._controller_ignore_blur = False
 
     def _controller_focus_left(self, _controller) -> None:
         if (
             self._controller_close_on_blur
             and self._controller_was_active
-            and not self._controller_ignore_blur
             and not self._add_pending
+            and self._controller_stack.get_visible_child_name() == "libraries"
         ):
-            self._close_add()
             self._controller_window.close()
 
     @staticmethod
@@ -752,7 +746,6 @@ class DesktopApplication(Adw.Application):
         self._controller_message.set_text(
             "No Libraries yet." if not result else ""
         )
-        self._controller_focus = self._controller_add
 
     def _profile_row(self, view: ProfileView):
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -975,24 +968,33 @@ class DesktopApplication(Adw.Application):
         return False
 
     def _choose_add_mount(self, _button) -> None:
-        dialog = Gtk.FileDialog(title="Choose an empty Library folder")
-        self._controller_ignore_blur = True
-        dialog.select_folder(
-            self._controller_window, None, self._finish_add_mount
+        self._choose_mount(
+            self._add_entries["mount_path"],
+            self._add_message,
+            "Choose an empty Library folder",
         )
 
-    def _finish_add_mount(self, dialog, result) -> None:
+    def _choose_mount(self, entry, message, title: str) -> None:
+        dialog = Gtk.FileDialog(title=title)
+        dialog.select_folder(
+            self._controller_window,
+            None,
+            lambda selected, result: self._finish_mount(
+                selected, result, entry, message
+            ),
+        )
+
+    @staticmethod
+    def _finish_mount(dialog, result, entry, message) -> None:
         try:
             selected = dialog.select_folder_finish(result)
             path = selected.get_path()
             if not path:
                 raise ValueError
-            self._add_entries["mount_path"].set_text(path)
-            self._add_message.set_text("")
+            entry.set_text(path)
+            message.set_text("")
         except Exception:
-            self._add_message.set_text("No Library folder was selected.")
-        if not self._controller_close_on_blur:
-            self._controller_ignore_blur = False
+            message.set_text("No Library folder was selected.")
 
     def _create_add_profile(self, _button) -> None:
         if self._add_pending:
@@ -1168,6 +1170,11 @@ class DesktopApplication(Adw.Application):
         _css(self._settings_back, "flat", "circular")
         self._settings_back.connect("clicked", self._close_settings)
         toolbar.append(self._settings_back)
+        toolbar.append(Gtk.Box(hexpand=True))
+        self._save_button = Gtk.Button(label="Save Settings")
+        self._save_button.connect("clicked", self._save_settings)
+        self._profile_controls.append(self._save_button)
+        toolbar.append(self._save_button)
         content.append(toolbar)
         grid = Gtk.Grid(
             column_spacing=12,
@@ -1211,9 +1218,18 @@ class DesktopApplication(Adw.Application):
             grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
             entry = Gtk.Entry(hexpand=True)
             entry.set_visibility(visible)
+            if name == "mount_path" and hasattr(entry, "set_editable"):
+                entry.set_editable(False)
             grid.attach(entry, 1, row, 1, 1)
             self._entries[name] = entry
             self._profile_controls.append(entry)
+            if name == "mount_path":
+                self._settings_mount_choose = Gtk.Button(label="Choose…")
+                self._settings_mount_choose.connect(
+                    "clicked", self._choose_settings_mount
+                )
+                grid.attach(self._settings_mount_choose, 2, row, 1, 1)
+                self._profile_controls.append(self._settings_mount_choose)
 
         self._remote_delete = Gtk.CheckButton(label="Enable remote deletion")
         self._profile_controls.append(self._remote_delete)
@@ -1291,13 +1307,16 @@ class DesktopApplication(Adw.Application):
         grid.attach(upload_controls, 1, len(fields) + 8, 1, 1)
         self._message = Gtk.Label(label="", xalign=0)
         grid.attach(self._message, 0, len(fields) + 9, 2, 1)
-        self._save_button = Gtk.Button(label="Save Settings")
-        self._save_button.connect("clicked", self._save_settings)
-        self._profile_controls.append(self._save_button)
-        grid.attach(self._save_button, 1, len(fields) + 10, 1, 1)
         self._settings_page = content
         self._controller_stack.add_named(content, "settings")
         self._set_profile_controls_sensitive(False)
+
+    def _choose_settings_mount(self, _button) -> None:
+        self._choose_mount(
+            self._entries["mount_path"],
+            self._message,
+            "Choose a Library folder",
+        )
 
     def _set_profile_controls_sensitive(self, sensitive: bool) -> None:
         for control in self._profile_controls:

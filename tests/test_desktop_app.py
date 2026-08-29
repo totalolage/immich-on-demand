@@ -225,6 +225,9 @@ class _Stack(_Container):
     def set_visible_child_name(self, name: str) -> None:
         self.visible_name = name
 
+    def get_visible_child_name(self) -> str:
+        return self.visible_name
+
 
 class _Grid(_Container):
     def attach(self, child, *_position) -> None:
@@ -622,7 +625,7 @@ class DesktopApplicationTests(unittest.TestCase):
             ("keyboard", window, "on-demand"),
         )
         self.assertEqual(window.present_count, 1)
-        self.assertEqual(application._controller_focus.focus_count, 1)
+        self.assertEqual(application._controller_add.focus_count, 0)
 
         calls = list(module.Gtk4LayerShell.calls)
         window.set_active(True)
@@ -756,7 +759,7 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertEqual(
             application._controller_window.content.properties["margin_top"], 12
         )
-        self.assertEqual(application._controller_add.focus_count, 1)
+        self.assertEqual(application._controller_add.focus_count, 0)
         original_row = application._controller_rows[0]
         with (
             mock.patch.object(module, "profiles", return_value=(home,)),
@@ -787,7 +790,7 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertIn("dim-label", buttons[0].css_classes)
         application.do_shutdown()
 
-    def test_loaded_controller_focuses_add_before_each_rows_actions(self) -> None:
+    def test_loaded_controller_tabs_add_before_each_rows_actions(self) -> None:
         module, _idle = _load_desktop_app()
         home = _profile("home")
         work = _profile("work")
@@ -805,7 +808,9 @@ class DesktopApplicationTests(unittest.TestCase):
 
         application._open_controller(1900, 16)
 
-        self.assertEqual(application._controller_add.focus_count, 1)
+        self.assertEqual(application._controller_add.focus_count, 0)
+        overview = application._controller_stack.named["libraries"]
+        self.assertIs(overview.children[0].children[-1], application._controller_add)
         self.assertEqual(
             [
                 button.properties["accessible-label"]
@@ -834,6 +839,14 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertEqual(application._controller_window.present_count, 1)
         self.assertEqual(application._controller_stack.visible_name, "settings")
         self.assertEqual(application._profile_selector.get_selected(), 1)
+        self.assertIs(
+            application._settings_page.children[0].children[0],
+            application._settings_back,
+        )
+        self.assertIs(
+            application._settings_page.children[0].children[-1],
+            application._save_button,
+        )
         select.assert_called_once_with(home)
         application._settings_back.click()
         self.assertEqual(application._controller_stack.visible_name, "libraries")
@@ -971,13 +984,11 @@ class DesktopApplicationTests(unittest.TestCase):
         application._choose_add_mount(None)
         assert _FileDialog.last is not None
         self.assertIs(_FileDialog.last.parent, application._controller_window)
+        application._controller_focus_tracker.enter()
         application._controller_focus_tracker.leave()
         self.assertFalse(application._controller_window.closed)
         selected = types.SimpleNamespace(get_path=lambda: "/mnt/new-library")
         _FileDialog.last.callback(_FileDialog.last, selected)
-        self.assertTrue(application._controller_ignore_blur)
-        application._controller_focus_tracker.enter()
-        self.assertFalse(application._controller_ignore_blur)
         self.assertFalse(application._controller_window.closed)
 
         self.assertEqual(
@@ -989,6 +1000,42 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertIsNone(application._add_page)
         self.assertEqual(application._controller_stack.visible_name, "libraries")
         self.assertEqual(application._add_entries, {})
+        application.do_shutdown()
+
+    def test_settings_uses_native_folder_picker_without_dismissing_panel(self) -> None:
+        module, idle = _load_desktop_app()
+        home = _profile("home")
+        application = _selected_application(module, idle, home, _settings())
+        application._present_controller(True)
+        application._controller_stack.set_visible_child_name("settings")
+        application._controller_focus_tracker.enter()
+
+        self.assertFalse(application._entries["mount_path"].properties["editable"])
+        application._settings_mount_choose.click()
+        assert _FileDialog.last is not None
+        self.assertIs(_FileDialog.last.parent, application._controller_window)
+        application._controller_focus_tracker.leave()
+        self.assertFalse(application._controller_window.closed)
+        selected = types.SimpleNamespace(get_path=lambda: "/mnt/changed")
+        _FileDialog.last.callback(_FileDialog.last, selected)
+
+        self.assertEqual(application._entries["mount_path"].get_text(), "/mnt/changed")
+        self.assertFalse(application._controller_window.closed)
+        application.do_shutdown()
+
+    def test_settings_selector_focus_does_not_dismiss_panel(self) -> None:
+        module, _idle = _load_desktop_app()
+        home = _profile("home")
+        with mock.patch.object(module, "profiles", return_value=(home,)):
+            application = module.DesktopApplication()
+            application._open_settings(home)
+        application._controller_close_on_blur = True
+        application._controller_focus_tracker.enter()
+
+        application._controller_focus_tracker.leave()
+
+        self.assertEqual(application._controller_stack.visible_name, "settings")
+        self.assertFalse(application._controller_window.closed)
         application.do_shutdown()
 
     def test_add_cannot_close_or_submit_twice_while_creation_is_pending(self) -> None:
