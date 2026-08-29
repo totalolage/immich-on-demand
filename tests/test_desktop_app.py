@@ -72,8 +72,21 @@ class _UnregisterVirtual:
         application.dbus_calls.append(("unregister", connection, object_path))
 
 
+class _LifecycleVirtual:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __get__(self, _instance, _owner):
+        return self
+
+    def __call__(self, application):
+        application.lifecycle_calls.append(self.name)
+
+
 class _Application:
     run_calls: list[list[str]] = []
+    do_startup = _LifecycleVirtual("startup")
+    do_shutdown = _LifecycleVirtual("shutdown")
     do_dbus_register = _RegisterVirtual()
     do_dbus_unregister = _UnregisterVirtual()
 
@@ -82,9 +95,7 @@ class _Application:
         self.held = False
         self.actions: list[object] = []
         self.dbus_calls: list[tuple[object, ...]] = []
-
-    def do_startup(self) -> None:
-        pass
+        self.lifecycle_calls: list[str] = []
 
     def hold(self) -> None:
         self.held = True
@@ -97,9 +108,6 @@ class _Application:
 
     def activate(self) -> None:
         self.do_activate()
-
-    def do_shutdown(self) -> None:
-        pass
 
     def run(self, arguments: list[str]) -> int:
         self.run_calls.append(arguments)
@@ -430,6 +438,7 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertIsNone(application._controller_window)
         self.assertEqual(application._controller_poll, 9)
         application.do_shutdown()
+        self.assertEqual(application.lifecycle_calls, ["startup", "shutdown"])
 
     def test_dbus_virtuals_call_the_unbound_gi_base_with_self(self) -> None:
         module, _idle = _load_desktop_app()

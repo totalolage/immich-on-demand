@@ -404,7 +404,7 @@ class DesktopApplication(Adw.Application):
         self._save_button = None
 
     def do_startup(self) -> None:
-        super().do_startup()
+        Gio.Application.do_startup(self)
         provider = Gtk.CssProvider()
         provider.load_from_string(_CONTROLLER_CSS)
         Gtk.StyleContext.add_provider_for_display(
@@ -523,7 +523,7 @@ class DesktopApplication(Adw.Application):
         if self._status_icon is not None:
             self._status_icon.close()
         self._worker.close()
-        super().do_shutdown()
+        Gio.Application.do_shutdown(self)
 
     def _build_controller(self) -> None:
         self._controller_window = Adw.ApplicationWindow(
