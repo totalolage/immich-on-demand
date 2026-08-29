@@ -380,6 +380,7 @@ class DesktopApplication(Adw.Application):
         self._controller_loaded = False
         self._controller_refresh_pending = False
         self._controller_focus = None
+        self._controller_focus_tracker = None
         self._controller_add = None
         self._controller_poll = 0
         self._controller_layer_shell = False
@@ -482,7 +483,10 @@ class DesktopApplication(Adw.Application):
         if self._controller_window is None:
             self._build_controller()
         self._controller_close_on_blur = from_status_icon
-        self._controller_was_active = self._controller_window.is_active()
+        self._controller_was_active = (
+            self._controller_focus_tracker is not None
+            and self._controller_focus_tracker.contains_focus()
+        )
         self._controller_window.set_decorated(not from_status_icon)
         self._controller_header.set_visible(not from_status_icon)
         if self._controller_layer_shell:
@@ -595,9 +599,6 @@ class DesktopApplication(Adw.Application):
                 Gtk4LayerShell.Edge.RIGHT,
                 _CONTROLLER_EDGE_GAP,
             )
-        self._controller_window.connect(
-            "notify::is-active", self._controller_active_changed
-        )
         content = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
             spacing=12,
@@ -637,21 +638,31 @@ class DesktopApplication(Adw.Application):
         content.append(self._controller_stack)
         self._controller_add = add
         self._controller_focus = add
+        self._controller_focus_tracker = Gtk.EventControllerFocus()
+        self._controller_focus_tracker.connect(
+            "enter", self._controller_focus_entered
+        )
+        self._controller_focus_tracker.connect(
+            "leave", self._controller_focus_left
+        )
+        content.add_controller(self._controller_focus_tracker)
         self._controller_window.set_content(content)
         if self._controller_loaded:
             self._render_controller(self._controller_views)
 
-    def _controller_active_changed(self, window, _property) -> None:
-        if window.is_active():
-            self._controller_was_active = True
-        elif (
+    def _controller_focus_entered(self, _controller) -> None:
+        self._controller_was_active = True
+        self._controller_ignore_blur = False
+
+    def _controller_focus_left(self, _controller) -> None:
+        if (
             self._controller_close_on_blur
             and self._controller_was_active
             and not self._controller_ignore_blur
             and not self._add_pending
         ):
             self._close_add()
-            window.close()
+            self._controller_window.close()
 
     @staticmethod
     def _clear_box(box) -> None:
@@ -734,7 +745,6 @@ class DesktopApplication(Adw.Application):
                     self._profile_selector.model = model
         self._clear_box(self._controller_list)
         self._controller_rows.clear()
-        self._controller_focus = None
         for view in result:
             row = self._profile_row(view)
             self._controller_rows.append(row)
@@ -742,8 +752,7 @@ class DesktopApplication(Adw.Application):
         self._controller_message.set_text(
             "No Libraries yet." if not result else ""
         )
-        if self._controller_focus is None:
-            self._controller_focus = self._controller_add
+        self._controller_focus = self._controller_add
 
     def _profile_row(self, view: ProfileView):
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -783,7 +792,6 @@ class DesktopApplication(Adw.Application):
         )
         row.append(state)
         action = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        primary = None
         power_label = f"Power unavailable for {view.profile.id}"
         power_color = "dim-label"
         if view.state is ProfileState.DISABLED:
@@ -800,7 +808,6 @@ class DesktopApplication(Adw.Application):
             power.connect(
                 "clicked", lambda _button, selected=view.profile: self._enable(selected)
             )
-            primary = power
         elif view.state in {
             ProfileState.MOUNTED,
             ProfileState.OFFLINE,
@@ -809,7 +816,6 @@ class DesktopApplication(Adw.Application):
             power.connect(
                 "clicked", lambda _button, selected=view.profile: self._disable(selected)
             )
-            primary = power
         else:
             power.set_sensitive(False)
         action.append(power)
@@ -822,7 +828,6 @@ class DesktopApplication(Adw.Application):
                 ),
             )
             action.append(retry)
-            primary = retry
         if view.state is ProfileState.DISABLED:
             remove = Gtk.Button(label="Remove")
             _css(remove, "destructive-action")
@@ -830,8 +835,6 @@ class DesktopApplication(Adw.Application):
                 "clicked", lambda _button, selected=view.profile: self._confirm_remove(selected)
             )
             action.append(remove)
-            if primary is None:
-                primary = remove
         if view.pending_uploads or view.state in {
             ProfileState.FINISHING,
             ProfileState.NEEDS_ATTENTION,
@@ -842,8 +845,6 @@ class DesktopApplication(Adw.Application):
                 lambda _button, selected=view.profile: self._open_uploads(selected),
             )
             action.append(uploads)
-            if primary is None:
-                primary = uploads
         settings_button = _icon_button(
             "preferences-system-symbolic", f"Settings for {view.profile.id}"
         )
@@ -852,10 +853,6 @@ class DesktopApplication(Adw.Application):
             "clicked", lambda _button, selected=view.profile: self._open_settings(selected)
         )
         action.append(settings_button)
-        if primary is None:
-            primary = settings_button
-        if self._controller_focus is None:
-            self._controller_focus = primary
         row.append(action)
         return row
 
@@ -994,7 +991,7 @@ class DesktopApplication(Adw.Application):
             self._add_message.set_text("")
         except Exception:
             self._add_message.set_text("No Library folder was selected.")
-        finally:
+        if not self._controller_close_on_blur:
             self._controller_ignore_blur = False
 
     def _create_add_profile(self, _button) -> None:

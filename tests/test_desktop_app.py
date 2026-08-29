@@ -164,10 +164,31 @@ class _ApplicationWindow:
             callback(self, None)
 
 
+class _FocusController:
+    def __init__(self) -> None:
+        self.callbacks = {}
+        self._contains_focus = False
+
+    def connect(self, signal: str, callback) -> None:
+        self.callbacks[signal] = callback
+
+    def contains_focus(self) -> bool:
+        return self._contains_focus
+
+    def enter(self) -> None:
+        self._contains_focus = True
+        self.callbacks["enter"](self)
+
+    def leave(self) -> None:
+        self._contains_focus = False
+        self.callbacks["leave"](self)
+
+
 class _Container:
     def __init__(self, **properties) -> None:
         self.properties = properties
         self.children: list[object] = []
+        self.controllers: list[object] = []
         self.visible = True
 
     def append(self, child) -> None:
@@ -178,6 +199,9 @@ class _Container:
 
     def set_visible(self, value: bool) -> None:
         self.visible = value
+
+    def add_controller(self, controller) -> None:
+        self.controllers.append(controller)
 
 
 class _Stack(_Container):
@@ -450,6 +474,7 @@ def _load_desktop_app():
         CheckButton=_CheckButton,
         DropDown=_DropDown,
         Entry=_Entry,
+        EventControllerFocus=_FocusController,
         FileDialog=_FileDialog,
         Grid=_Grid,
         ScrolledWindow=_Container,
@@ -622,8 +647,8 @@ class DesktopApplicationTests(unittest.TestCase):
                 labels.append(widget.get_text())
             pending.extend(getattr(widget, "children", ()))
         self.assertNotIn("Libraries", labels)
-        application._controller_window.set_active(True)
-        application._controller_window.set_active(False)
+        application._controller_focus_tracker.enter()
+        application._controller_focus_tracker.leave()
         self.assertTrue(application._controller_window.closed)
 
         application._open_controller(1900, 16)
@@ -637,6 +662,18 @@ class DesktopApplicationTests(unittest.TestCase):
         application.do_activate()
         self.assertTrue(application._controller_window.decorated)
         self.assertTrue(application._controller_header.visible)
+        application.do_shutdown()
+
+    def test_child_surface_focus_does_not_dismiss_the_controller(self) -> None:
+        module, _idle = _load_desktop_app()
+        application = module.DesktopApplication()
+        application._open_controller(1900, 16)
+        application._controller_focus_tracker.enter()
+
+        application._controller_window.set_active(False)
+
+        self.assertFalse(application._controller_window.closed)
+        self.assertTrue(application._controller_focus_tracker.contains_focus())
         application.do_shutdown()
 
     def test_status_icon_can_open_profiles_before_the_settings_window(self) -> None:
@@ -748,6 +785,40 @@ class DesktopApplicationTests(unittest.TestCase):
         )
         self.assertFalse(buttons[0].sensitive)
         self.assertIn("dim-label", buttons[0].css_classes)
+        application.do_shutdown()
+
+    def test_loaded_controller_focuses_add_before_each_rows_actions(self) -> None:
+        module, _idle = _load_desktop_app()
+        home = _profile("home")
+        work = _profile("work")
+        application = module.DesktopApplication()
+        application._controller_loaded = True
+        application._controller_views = tuple(
+            module.ProfileView(
+                profile,
+                Path(f"/mnt/{profile.id}"),
+                f"https://{profile.id}.example.test",
+                module.ProfileState.MOUNTED,
+            )
+            for profile in (home, work)
+        )
+
+        application._open_controller(1900, 16)
+
+        self.assertEqual(application._controller_add.focus_count, 1)
+        self.assertEqual(
+            [
+                button.properties["accessible-label"]
+                for row in application._controller_rows
+                for button in row.children[-1].children
+            ],
+            [
+                "Disable home",
+                "Settings for home",
+                "Disable work",
+                "Settings for work",
+            ],
+        )
         application.do_shutdown()
 
     def test_controller_settings_uses_the_existing_window_and_back_navigation(self) -> None:
@@ -882,7 +953,8 @@ class DesktopApplicationTests(unittest.TestCase):
     def test_add_uses_native_folder_picker_and_defaults_to_enabled(self) -> None:
         module, _idle = _load_desktop_app()
         application = module.DesktopApplication()
-        application.do_activate()
+        application._open_controller(1900, 16)
+        application._controller_focus_tracker.enter()
 
         application._begin_add()
         self.assertTrue(application._add_enabled.get_active())
@@ -899,8 +971,14 @@ class DesktopApplicationTests(unittest.TestCase):
         application._choose_add_mount(None)
         assert _FileDialog.last is not None
         self.assertIs(_FileDialog.last.parent, application._controller_window)
+        application._controller_focus_tracker.leave()
+        self.assertFalse(application._controller_window.closed)
         selected = types.SimpleNamespace(get_path=lambda: "/mnt/new-library")
         _FileDialog.last.callback(_FileDialog.last, selected)
+        self.assertTrue(application._controller_ignore_blur)
+        application._controller_focus_tracker.enter()
+        self.assertFalse(application._controller_ignore_blur)
+        self.assertFalse(application._controller_window.closed)
 
         self.assertEqual(
             application._add_entries["mount_path"].get_text(),
