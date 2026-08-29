@@ -25,17 +25,11 @@ from .controller import (
     reconcile_profile,
     remove_profile,
     retry_profile,
+    update_profile,
 )
 from .desktop import run_action
-from .profiles import (
-    Profile,
-    ProfileLifecycle,
-    manage_profile,
-    profiles,
-    read_profile_lifecycle,
-    select_profile,
-)
-from .settings import Settings, load, save, store_api_key
+from .profiles import Profile, profiles, select_profile
+from .settings import Settings, load
 
 gi.require_version("Adw", "1")
 gi.require_version("Gio", "2.0")
@@ -1446,14 +1440,6 @@ class DesktopApplication(Adw.Application):
             return
         profile, generation = captured
         try:
-            lifecycle = read_profile_lifecycle(profile)
-        except Exception:
-            self._save_feedback("Could not check Library state.", "error")
-            return
-        if lifecycle is not ProfileLifecycle.DISABLED:
-            self._save_feedback("Disable Library before saving.", "error")
-            return
-        try:
             settings = self._settings_from_form()
         except (TypeError, ValueError):
             self._save_feedback("Settings are invalid.", "error")
@@ -1462,22 +1448,7 @@ class DesktopApplication(Adw.Application):
         mutation_key = self._entries["mutation_key"].get_text()
 
         def persist() -> Settings:
-            with manage_profile(profile, settings.mount_path):
-                save(settings, profile.config / "config.json")
-                if read_only_key:
-                    store_api_key(
-                        settings,
-                        "read-only",
-                        read_only_key,
-                        profile_id=profile.id,
-                    )
-                if mutation_key:
-                    store_api_key(
-                        settings,
-                        "mutation",
-                        mutation_key,
-                        profile_id=profile.id,
-                    )
+            update_profile(profile, settings, read_only_key, mutation_key)
             return settings
 
         if not self._worker.submit(

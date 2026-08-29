@@ -224,6 +224,37 @@ def create_profile(
     return profile
 
 
+def update_profile(
+    profile: Profile,
+    settings: Settings,
+    read_key: str,
+    mutation_key: str,
+) -> None:
+    lifecycle = read_profile_lifecycle(profile)
+    if lifecycle is ProfileLifecycle.DRAINING:
+        raise ProfileError("Profile is finishing uploads")
+    restart = lifecycle is ProfileLifecycle.ENABLED
+    if restart:
+        completed = _systemctl("stop", *_units(profile))
+        if completed.returncode != 0:
+            _systemctl("start", _units(profile)[0])
+            raise RuntimeError("could not stop Profile service")
+    try:
+        with manage_profile(profile, settings.mount_path):
+            save(settings, profile.config / "config.json")
+            if read_key:
+                store_api_key(
+                    settings, "read-only", read_key, profile_id=profile.id
+                )
+            if mutation_key:
+                store_api_key(
+                    settings, "mutation", mutation_key, profile_id=profile.id
+                )
+    finally:
+        if restart and _systemctl("start", _units(profile)[0]).returncode != 0:
+            raise RuntimeError("could not restart Profile service")
+
+
 def enable_profile(profile: Profile) -> None:
     write_profile_lifecycle(profile, ProfileLifecycle.ENABLED)
     completed = _systemctl("enable", "--now", _units(profile)[0])

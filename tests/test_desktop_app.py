@@ -1,4 +1,3 @@
-from contextlib import contextmanager
 import importlib
 from pathlib import Path
 import queue
@@ -8,7 +7,7 @@ import types
 import unittest
 from unittest import mock
 
-from immich_on_demand.profiles import Profile, ProfileLifecycle
+from immich_on_demand.profiles import Profile
 from immich_on_demand.settings import Settings
 
 
@@ -511,8 +510,7 @@ class DesktopApplicationTests(unittest.TestCase):
             mock.patch.object(module, "profiles", return_value=(profile,)),
             mock.patch.object(module, "load") as load,
             mock.patch.object(module, "run_action") as run_action,
-            mock.patch.object(module, "save") as save,
-            mock.patch.object(module, "store_api_key") as store_api_key,
+            mock.patch.object(module, "update_profile") as update_profile,
         ):
             application = module.DesktopApplication()
             application.do_activate()
@@ -533,8 +531,7 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertEqual(application._message.get_text(), "Select a Profile.")
         load.assert_not_called()
         run_action.assert_not_called()
-        save.assert_not_called()
-        store_api_key.assert_not_called()
+        update_profile.assert_not_called()
         application.do_shutdown()
 
     def test_startup_holds_one_hidden_controller_and_installs_actions(self) -> None:
@@ -1163,66 +1160,38 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertEqual(application._message.get_text(), "Select a Profile.")
         application.do_shutdown()
 
-    def test_save_locks_mount_then_writes_config_before_nonblank_keys(self) -> None:
+    def test_save_delegates_the_selected_profile_and_clears_keys(self) -> None:
         module, idle = _load_desktop_app()
         profile = _profile("home")
         application = _selected_application(module, idle, profile, _settings())
         events: list[tuple[object, ...]] = []
         worker_threads: list[int] = []
 
-        @contextmanager
-        def manage(selected: Profile, mount_path: Path):
-            events.append(("manage", selected, mount_path))
-            yield selected
-            events.append(("unlock", selected))
-
-        def persist(settings: Settings, path: Path) -> None:
-            worker_threads.append(threading.get_ident())
-            events.append(("save", settings, path))
-
-        def store(
+        def update(
+            selected: Profile,
             settings: Settings,
-            purpose: str,
-            secret: str,
-            *,
-            profile_id: str,
+            read_key: str,
+            mutation_key: str,
         ) -> None:
             worker_threads.append(threading.get_ident())
-            events.append(("key", purpose, secret, profile_id, settings))
+            events.append((selected, settings, read_key, mutation_key))
 
         application._entries["server_url"].set_text("https://new.example.test")
         application._entries["mount_path"].set_text("/mnt/new")
         application._entries["read_only_key"].set_text("read-secret")
         application._entries["mutation_key"].set_text("mutation-secret")
-        with (
-            mock.patch.object(
-                module,
-                "read_profile_lifecycle",
-                return_value=ProfileLifecycle.DISABLED,
-            ),
-            mock.patch.object(module, "manage_profile", side_effect=manage),
-            mock.patch.object(module, "save", side_effect=persist),
-            mock.patch.object(module, "store_api_key", side_effect=store),
-        ):
+        with mock.patch.object(module, "update_profile", side_effect=update):
             application._save_button.click()
             self.assertEqual(application._entries["read_only_key"].get_text(), "")
             self.assertEqual(application._entries["mutation_key"].get_text(), "")
             idle.run_next()
 
-        written = events[1][1]
-        self.assertEqual(
-            [event[0] for event in events],
-            ["manage", "save", "key", "key", "unlock"],
-        )
-        self.assertEqual(events[0], ("manage", profile, Path("/mnt/new")))
-        self.assertEqual(events[1], ("save", written, profile.config / "config.json"))
-        self.assertEqual(
-            [(event[1], event[2], event[3]) for event in events[2:4]],
-            [
-                ("read-only", "read-secret", "home"),
-                ("mutation", "mutation-secret", "home"),
-            ],
-        )
+        self.assertEqual(len(events), 1)
+        selected, written, read_key, mutation_key = events[0]
+        self.assertEqual(selected, profile)
+        self.assertEqual(written.mount_path, Path("/mnt/new"))
+        self.assertEqual(read_key, "read-secret")
+        self.assertEqual(mutation_key, "mutation-secret")
         self.assertTrue(
             all(thread != threading.get_ident() for thread in worker_threads)
         )
@@ -1230,61 +1199,18 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertIn("success", application._save_message.css_classes)
         application.do_shutdown()
 
-    def test_running_profile_explains_why_settings_cannot_be_saved(self) -> None:
+    def test_settings_failure_is_shown_beside_save_without_details(self) -> None:
         module, idle = _load_desktop_app()
         profile = _profile("home")
         application = _selected_application(module, idle, profile, _settings())
-
-        with (
-            mock.patch.object(
-                module,
-                "read_profile_lifecycle",
-                return_value=ProfileLifecycle.ENABLED,
-            ),
-            mock.patch.object(module, "manage_profile") as manage,
-        ):
-            application._save_button.click()
-
-        manage.assert_not_called()
-        self.assertEqual(
-            application._save_message.get_text(),
-            "Disable Library before saving.",
-        )
-        self.assertIn("error", application._save_message.css_classes)
-        application.do_shutdown()
-
-    def test_key_failure_occurs_after_config_save_and_is_sanitized(self) -> None:
-        module, idle = _load_desktop_app()
-        profile = _profile("home")
-        application = _selected_application(module, idle, profile, _settings())
-        events: list[str] = []
-
-        @contextmanager
-        def manage(_profile: Profile, _mount_path: Path):
-            yield
-
-        def persist(_settings: Settings, _path: Path) -> None:
-            events.append("save")
-
-        def fail_store(*_args, **_kwargs) -> None:
-            events.append("key")
+        def fail_update(*_args, **_kwargs) -> None:
             raise RuntimeError("api-key and private path")
 
         application._entries["read_only_key"].set_text("replacement")
-        with (
-            mock.patch.object(
-                module,
-                "read_profile_lifecycle",
-                return_value=ProfileLifecycle.DISABLED,
-            ),
-            mock.patch.object(module, "manage_profile", side_effect=manage),
-            mock.patch.object(module, "save", side_effect=persist),
-            mock.patch.object(module, "store_api_key", side_effect=fail_store),
-        ):
+        with mock.patch.object(module, "update_profile", side_effect=fail_update):
             application._save_button.click()
             idle.run_next()
 
-        self.assertEqual(events, ["save", "key"])
         self.assertEqual(
             application._save_message.get_text(), "Could not save settings."
         )

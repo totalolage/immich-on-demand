@@ -125,7 +125,7 @@ Construct the unit name literally as `immich-on-demand@ID.service`; never pass t
 
 Every public CLI operation requires `--profile ID`, including `configure`, `auth-check`, `mount`, and every control command. Remove the public arbitrary `--config` escape hatch in 2.0; it selects settings without selecting the matching catalog, cache, credentials, or socket. The control frame does not need a Profile field. Connecting to the selected `0600` socket is the routing decision, and each handler already closes over one catalog and mount. A URI sent to that socket must still pass the service's existing mount-path check.
 
-The desktop application has one visible Profile selector. A launcher with no Profile selected opens the selector and performs no status, mutation, or save. A Nautilus launch passes `--profile ID`, and the GUI displays that selected immutable ID and mount before enabling controls. Saving settings or keys enters `manage_profile` and holds both management and Profile locks across the config and all key writes; it is refused while that Profile runs.
+The desktop application has one visible Profile selector. A launcher with no Profile selected opens the selector and performs no status, mutation, or save. A Nautilus launch passes `--profile ID`, and the GUI displays that selected immutable ID and mount before enabling controls. Saving an Enabled Profile stops its service, enters `manage_profile`, holds both management and Profile locks across the config and all key writes, and starts the service again even when persistence fails. A Disabled Profile stays stopped, while a Draining Profile refuses the conflicting edit.
 
 Every desktop worker submission captures the selected Profile value. Its completion callback either updates that same Profile's model or is discarded if the selector has moved; it never reads a later selection and applies an old result to it. Result relays include `--profile ID`, and Pending-upload pagination keeps one captured Profile for every page.
 
@@ -157,7 +157,7 @@ Interruption has these exact outcomes:
 | Read-only key write and exact read-back | The Profile can validate and run without mutations. A missing requested mutation key remains an editable incomplete setting, not a creation rollback. |
 | Mutation key write and exact read-back | The requested configuration and both keys are complete. |
 
-An active config always selects settings management rather than create. Saving existing settings likewise holds `manage_profile` across atomic config publication and every requested exact key replacement. It does not roll back a valid config by deleting directories or secrets after a later key failure.
+An active config always selects settings management rather than create. Saving existing settings likewise holds `manage_profile` across atomic config publication and every requested exact key replacement. The controller stops and restarts an Enabled service around that lock; a Disabled service remains stopped. It does not roll back a valid config by deleting directories or secrets after a later key failure.
 
 ## One-Profile migration
 

@@ -13,6 +13,7 @@ from immich_on_demand.controller import (
     reconcile_profile,
     remove_profile,
     retry_profile,
+    update_profile,
 )
 from immich_on_demand.profiles import Profile, ProfileError, ProfileLifecycle
 from immich_on_demand.settings import Settings
@@ -51,6 +52,97 @@ def systemctl(*states: tuple[str, str], returncode: int = 0):
 
 
 class ControllerTest(unittest.TestCase):
+    def test_enabled_profile_stops_saves_and_restarts_in_order(self) -> None:
+        selected = profile(Path("/profiles/home"))
+        configured = settings(Path("/profiles/home"))
+        events: list[object] = []
+
+        class Managed:
+            def __enter__(self):
+                events.append(("manage", selected, configured.mount_path))
+
+            def __exit__(self, *_args):
+                events.append("unlock")
+
+        def run(arguments, **_kwargs):
+            events.append(tuple(arguments))
+            return subprocess.CompletedProcess(arguments, 0)
+
+        with (
+            patch(
+                "immich_on_demand.controller.read_profile_lifecycle",
+                return_value=ProfileLifecycle.ENABLED,
+            ),
+            patch(
+                "immich_on_demand.controller.manage_profile",
+                return_value=Managed(),
+            ),
+            patch(
+                "immich_on_demand.controller.save",
+                side_effect=lambda value, path: events.append(("save", value, path)),
+            ),
+            patch(
+                "immich_on_demand.controller.store_api_key",
+                side_effect=lambda _value, purpose, secret, **_kwargs: events.append(
+                    ("key", purpose, secret)
+                ),
+            ),
+            patch("immich_on_demand.controller.subprocess.run", side_effect=run),
+        ):
+            update_profile(selected, configured, "read-key", "mutation-key")
+
+        self.assertEqual(
+            events,
+            [
+                (
+                    "systemctl",
+                    "--user",
+                    "stop",
+                    "immich-on-demand@home.service",
+                ),
+                ("manage", selected, configured.mount_path),
+                ("save", configured, selected.config / "config.json"),
+                ("key", "read-only", "read-key"),
+                ("key", "mutation", "mutation-key"),
+                "unlock",
+                (
+                    "systemctl",
+                    "--user",
+                    "start",
+                    "immich-on-demand@home.service",
+                ),
+            ],
+        )
+
+    def test_settings_failure_still_restarts_an_enabled_profile(self) -> None:
+        selected = profile(Path("/profiles/home"))
+        configured = settings(Path("/profiles/home"))
+        commands: list[list[str]] = []
+
+        def run(arguments, **_kwargs):
+            commands.append(arguments)
+            return subprocess.CompletedProcess(arguments, 0)
+
+        with (
+            patch(
+                "immich_on_demand.controller.read_profile_lifecycle",
+                return_value=ProfileLifecycle.ENABLED,
+            ),
+            patch("immich_on_demand.controller.manage_profile"),
+            patch(
+                "immich_on_demand.controller.save",
+                side_effect=RuntimeError("save failed"),
+            ),
+            patch("immich_on_demand.controller.subprocess.run", side_effect=run),
+            self.assertRaisesRegex(RuntimeError, "save failed"),
+        ):
+            update_profile(selected, configured, "", "")
+
+        self.assertEqual(
+            [command[2] for command in commands],
+            ["stop", "start"],
+        )
+
     def test_create_uses_empty_selected_folder_config_first_and_optional_enable(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
