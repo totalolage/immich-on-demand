@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import importlib
+from io import BytesIO
 from pathlib import Path
 import queue
 import sys
@@ -127,6 +128,8 @@ class _ApplicationWindow:
         self.closed = False
         self.hide_on_close = False
         self.resizable = True
+        self.decorated = True
+        self.active = False
         self.callbacks = {}
 
     def set_content(self, content) -> None:
@@ -134,6 +137,7 @@ class _ApplicationWindow:
 
     def present(self) -> None:
         self.present_count += 1
+        self.closed = False
 
     def close(self) -> None:
         callback = self.callbacks.get("close-request")
@@ -148,17 +152,55 @@ class _ApplicationWindow:
     def set_resizable(self, value: bool) -> None:
         self.resizable = value
 
+    def set_decorated(self, value: bool) -> None:
+        self.decorated = value
+
+    def get_is_active(self) -> bool:
+        return self.active
+
+    def set_active(self, value: bool) -> None:
+        self.active = value
+        callback = self.callbacks.get("notify::is-active")
+        if callback is not None:
+            callback(self, None)
+
 
 class _Container:
     def __init__(self, **properties) -> None:
         self.properties = properties
         self.children: list[object] = []
+        self.visible = True
 
     def append(self, child) -> None:
         self.children.append(child)
 
     def set_child(self, child) -> None:
         self.children = [child]
+
+    def set_visible(self, value: bool) -> None:
+        self.visible = value
+
+
+class _Stack(_Container):
+    def __init__(self, **properties) -> None:
+        super().__init__(**properties)
+        self.named: dict[str, object] = {}
+        self.visible_name = ""
+
+    def add_named(self, child, name: str) -> None:
+        self.children.append(child)
+        self.named[name] = child
+        if not self.visible_name:
+            self.visible_name = name
+
+    def remove(self, child) -> None:
+        self.children.remove(child)
+        for name, candidate in tuple(self.named.items()):
+            if candidate is child:
+                del self.named[name]
+
+    def set_visible_child_name(self, name: str) -> None:
+        self.visible_name = name
 
 
 class _Grid(_Container):
@@ -364,6 +406,7 @@ def _load_desktop_app():
         FileDialog=_FileDialog,
         Grid=_Grid,
         ScrolledWindow=_Container,
+        Stack=_Stack,
         Label=_Label,
         Orientation=types.SimpleNamespace(HORIZONTAL=1, VERTICAL=2),
         StringList=_StringList,
@@ -480,32 +523,53 @@ class DesktopApplicationTests(unittest.TestCase):
         )
         icon.close.assert_called_once_with()
 
+    def test_niri_ipc_sends_one_bounded_json_request(self) -> None:
+        module, _idle = _load_desktop_app()
+        connection = mock.MagicMock()
+        connection.makefile.return_value = BytesIO(b'{"Ok":{"Windows":[]}}\n')
+        context = mock.MagicMock()
+        context.__enter__.return_value = connection
+        with (
+            mock.patch.dict(module.os.environ, {"NIRI_SOCKET": "/run/user/1/niri"}),
+            mock.patch.object(module.socket, "socket", return_value=context),
+        ):
+            self.assertEqual(module._niri_request("Windows"), {"Windows": []})
+        connection.connect.assert_called_once_with("/run/user/1/niri")
+        connection.sendall.assert_called_once_with(b'"Windows"\n')
+
     def test_status_icon_places_the_fixed_controller_below_it_on_niri(self) -> None:
         module, idle = _load_desktop_app()
-        completed = module.subprocess.CompletedProcess
         responses = [
-            completed(
-                [],
-                0,
-                '[{"id":41,"title":"Libraries",'
-                '"app_id":"net.kalny.ImmichOnDemand","pid":1234}]',
-                "",
-            ),
-            completed(
-                [],
-                0,
-                '{"eDP-1":{"logical":{"x":0,"y":0,'
-                '"width":1920,"height":1080}}}',
-                "",
-            ),
-            completed([], 0, "", ""),
-            completed([], 0, "", ""),
-            completed([], 0, "", ""),
+            {
+                "Windows": [
+                    {
+                        "id": 41,
+                        "title": "Libraries",
+                        "app_id": "net.kalny.ImmichOnDemand",
+                        "pid": 1234,
+                    }
+                ]
+            },
+            {
+                "Outputs": {
+                    "eDP-1": {
+                        "logical": {
+                            "x": 0,
+                            "y": 0,
+                            "width": 1920,
+                            "height": 1080,
+                        }
+                    }
+                }
+            },
+            "Handled",
+            "Handled",
+            "Handled",
         ]
         with (
             mock.patch.object(module.os, "getpid", return_value=1234),
             mock.patch.dict(module.os.environ, {"NIRI_SOCKET": "/run/user/1/niri"}),
-            mock.patch.object(module.subprocess, "run", side_effect=responses) as run,
+            mock.patch.object(module, "_niri_request", side_effect=responses) as request,
             mock.patch.object(module, "profiles", return_value=()),
         ):
             application = module.DesktopApplication()
@@ -517,41 +581,54 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertFalse(application._controller_window.resizable)
         self.assertEqual(application._controller_window.properties["title"], "Libraries")
         self.assertEqual(
-            [call.args[0] for call in run.call_args_list],
+            [call.args[0] for call in request.call_args_list],
             [
-                ["niri", "msg", "--json", "windows"],
-                ["niri", "msg", "--json", "outputs"],
-                [
-                    "niri",
-                    "msg",
-                    "action",
-                    "move-window-to-monitor",
-                    "--id",
-                    "41",
-                    "eDP-1",
-                ],
-                [
-                    "niri",
-                    "msg",
-                    "action",
-                    "move-window-to-floating",
-                    "--id",
-                    "41",
-                ],
-                [
-                    "niri",
-                    "msg",
-                    "action",
-                    "move-floating-window",
-                    "--id",
-                    "41",
-                    "-x",
-                    "1392",
-                    "-y",
-                    "40",
-                ],
+                "Windows",
+                "Outputs",
+                {"Action": {"MoveWindowToMonitor": {"id": 41, "output": "eDP-1"}}},
+                {"Action": {"MoveWindowToFloating": {"id": 41}}},
+                {
+                    "Action": {
+                        "MoveFloatingWindow": {
+                            "id": 41,
+                            "x": {"SetFixed": 1392.0},
+                            "y": {"SetFixed": 40.0},
+                        }
+                    }
+                },
             ],
         )
+        application.do_shutdown()
+
+    def test_status_controller_is_undecorated_and_closes_on_focus_loss(self) -> None:
+        module, idle = _load_desktop_app()
+        with (
+            mock.patch.object(module, "profiles", return_value=()),
+            mock.patch.object(module, "_place_controller_on_niri", return_value=True),
+        ):
+            application = module.DesktopApplication()
+            application.do_startup()
+            idle.run_next()
+            application._open_controller(1900, 16)
+            idle.run_next()
+
+        self.assertFalse(application._controller_window.decorated)
+        self.assertFalse(application._controller_header.visible)
+        labels = []
+        pending = [application._controller_window.content]
+        while pending:
+            widget = pending.pop()
+            if isinstance(widget, _Label):
+                labels.append(widget.get_text())
+            pending.extend(getattr(widget, "children", ()))
+        self.assertNotIn("Libraries", labels)
+        application._controller_window.set_active(True)
+        application._controller_window.set_active(False)
+        self.assertTrue(application._controller_window.closed)
+
+        application.do_activate()
+        self.assertTrue(application._controller_window.decorated)
+        self.assertTrue(application._controller_header.visible)
         application.do_shutdown()
 
     def test_controller_renders_path_url_state_and_actions_for_each_profile(self) -> None:
@@ -718,7 +795,8 @@ class DesktopApplicationTests(unittest.TestCase):
 
         application._begin_add()
         self.assertTrue(application._add_enabled.get_active())
-        grid = application._add_window.content.children[2]
+        self.assertEqual(application._controller_stack.visible_name, "add")
+        grid = application._add_page.children[1]
         labelled = {
             child.properties.get("mnemonic_widget")
             for child in grid.children
@@ -729,7 +807,7 @@ class DesktopApplicationTests(unittest.TestCase):
         )
         application._choose_add_mount(None)
         assert _FileDialog.last is not None
-        self.assertIs(_FileDialog.last.parent, application._add_window)
+        self.assertIs(_FileDialog.last.parent, application._controller_window)
         selected = types.SimpleNamespace(get_path=lambda: "/mnt/new-library")
         _FileDialog.last.callback(_FileDialog.last, selected)
 
@@ -738,8 +816,9 @@ class DesktopApplicationTests(unittest.TestCase):
             "/mnt/new-library",
         )
         application._add_entries["read_key"].set_text("secret")
-        application._add_window.close()
-        self.assertIsNone(application._add_window)
+        application._close_add()
+        self.assertIsNone(application._add_page)
+        self.assertEqual(application._controller_stack.visible_name, "libraries")
         self.assertEqual(application._add_entries, {})
         application.do_shutdown()
 
@@ -764,15 +843,15 @@ class DesktopApplicationTests(unittest.TestCase):
         submit.assert_called_once()
         self.assertTrue(application._add_pending)
         self.assertFalse(application._add_button.sensitive)
-        application._add_window.close()
-        self.assertFalse(application._add_window.closed)
-        self.assertIsNotNone(application._add_window)
+        application._close_add()
+        self.assertIsNotNone(application._add_page)
+        self.assertEqual(application._controller_stack.visible_name, "add")
 
         application._finish_add_profile(False, None)
         self.assertFalse(application._add_pending)
         self.assertTrue(application._add_button.sensitive)
-        application._add_window.close()
-        self.assertIsNone(application._add_window)
+        application._close_add()
+        self.assertIsNone(application._add_page)
         application.do_shutdown()
 
     def test_remove_requires_exact_profile_id_and_shows_path_and_url(self) -> None:

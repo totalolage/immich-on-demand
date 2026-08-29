@@ -4,6 +4,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import threading
@@ -41,6 +42,7 @@ _CONTROLLER_TITLE = "Libraries"
 _CONTROLLER_WIDTH = 520
 _CONTROLLER_EDGE_GAP = 8
 _CONTROLLER_BELOW_ICON = 24
+_NIRI_REPLY_LIMIT = 1 << 20
 _PIN_POLL_SECONDS = 0.5
 _ACTION_WAIT_SECONDS = 300
 _UPLOAD_STATES = frozenset(
@@ -122,28 +124,37 @@ def _relay_result(profile: Profile, name: str) -> None:
         pass
 
 
+def _niri_request(request: object) -> object:
+    path = os.environ["NIRI_SOCKET"]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(0.5)
+        connection.connect(path)
+        connection.sendall(
+            json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
+        )
+        connection.shutdown(socket.SHUT_WR)
+        with connection.makefile("rb") as reader:
+            raw = reader.readline(_NIRI_REPLY_LIMIT + 1)
+    if not raw or len(raw) > _NIRI_REPLY_LIMIT:
+        raise ValueError("invalid Niri response")
+    response = json.loads(raw)
+    if not isinstance(response, dict) or set(response) != {"Ok"}:
+        raise ValueError("Niri action failed")
+    return response["Ok"]
+
+
 def _place_controller_on_niri(x: int, y: int) -> bool:
     if "NIRI_SOCKET" not in os.environ:
         return True
 
-    def run(*arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["niri", "msg", *arguments],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=0.5,
-        )
-
     try:
-        windows = run("--json", "windows")
-        if windows.returncode:
-            return True
+        windows = _niri_request("Windows")
         target = next(
             (
                 window
-                for window in json.loads(windows.stdout)
+                for window in windows["Windows"]
                 if window.get("pid") == os.getpid()
+                and window.get("app_id") == _APPLICATION_ID
                 and window.get("title") == _CONTROLLER_TITLE
             ),
             None,
@@ -151,13 +162,11 @@ def _place_controller_on_niri(x: int, y: int) -> bool:
         if target is None:
             return False
 
-        outputs = run("--json", "outputs")
-        if outputs.returncode:
-            return True
+        outputs = _niri_request("Outputs")
         output_name, logical = next(
             (
                 (name, output.get("logical"))
-                for name, output in json.loads(outputs.stdout).items()
+                for name, output in outputs["Outputs"].items()
                 if output.get("logical") is not None
                 and output["logical"]["x"] <= x
                 < output["logical"]["x"] + output["logical"]["width"]
@@ -179,24 +188,29 @@ def _place_controller_on_niri(x: int, y: int) -> bool:
             ),
         )
         top = max(_CONTROLLER_EDGE_GAP, local_y + _CONTROLLER_BELOW_ICON)
-        window_id = str(target["id"])
-        for arguments in (
-            ("action", "move-window-to-monitor", "--id", window_id, output_name),
-            ("action", "move-window-to-floating", "--id", window_id),
-            (
-                "action",
-                "move-floating-window",
-                "--id",
-                window_id,
-                "-x",
-                str(left),
-                "-y",
-                str(top),
-            ),
+        window_id = target["id"]
+        for request in (
+            {
+                "Action": {
+                    "MoveWindowToMonitor": {
+                        "id": window_id,
+                        "output": output_name,
+                    }
+                }
+            },
+            {"Action": {"MoveWindowToFloating": {"id": window_id}}},
+            {
+                "Action": {
+                    "MoveFloatingWindow": {
+                        "id": window_id,
+                        "x": {"SetFixed": float(left)},
+                        "y": {"SetFixed": float(top)},
+                    }
+                }
+            },
         ):
-            if run(*arguments).returncode:
-                break
-    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            _niri_request(request)
+    except (OSError, ValueError, TypeError, KeyError):
         pass
     return True
 
@@ -454,10 +468,15 @@ class DesktopApplication(Adw.Application):
         self._controller_add = None
         self._controller_poll = 0
         self._controller_anchor: tuple[int, int, int] | None = None
+        self._controller_header = None
+        self._controller_stack = None
+        self._controller_close_on_blur = False
+        self._controller_was_active = False
+        self._controller_ignore_blur = False
         self._notified_attention: set[str] = set()
         self._reconciled: set[str] = set()
         self._status_icon = None
-        self._add_window = None
+        self._add_page = None
         self._add_entries: dict[str, object] = {}
         self._add_pending = False
         self._add_button = None
@@ -539,14 +558,21 @@ class DesktopApplication(Adw.Application):
         if self._window is None:
             self._build_window()
             self._message.set_text("Select a Profile.")
+        self._present_controller(False)
+
+    def _present_controller(self, from_status_icon: bool) -> None:
         if self._controller_window is None:
             self._build_controller()
+        self._controller_close_on_blur = from_status_icon
+        self._controller_was_active = False
+        self._controller_window.set_decorated(not from_status_icon)
+        self._controller_header.set_visible(not from_status_icon)
         self._controller_window.present()
         if self._controller_focus is not None:
             self._controller_focus.grab_focus()
 
     def _open_controller(self, x: int | None, y: int | None) -> None:
-        self.do_activate()
+        self._present_controller(x is not None and y is not None)
         if x is None or y is None:
             return
         self._controller_anchor = (x, y, 0)
@@ -635,6 +661,9 @@ class DesktopApplication(Adw.Application):
         )
         self._controller_window.set_hide_on_close(True)
         self._controller_window.set_resizable(False)
+        self._controller_window.connect(
+            "notify::is-active", self._controller_active_changed
+        )
         content = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
             spacing=12,
@@ -643,11 +672,10 @@ class DesktopApplication(Adw.Application):
             margin_end=16,
         )
         _css(content, "controller")
-        header = Adw.HeaderBar()
-        content.append(header)
-        title = Gtk.Label(label="Libraries", xalign=0)
-        _css(title, "title-1")
-        content.append(title)
+        self._controller_header = Adw.HeaderBar()
+        content.append(self._controller_header)
+        self._controller_stack = Gtk.Stack()
+        overview = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self._controller_list = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
             spacing=8,
@@ -659,19 +687,33 @@ class DesktopApplication(Adw.Application):
             propagate_natural_height=True,
         )
         profile_scroll.set_child(self._controller_list)
-        content.append(profile_scroll)
+        overview.append(profile_scroll)
         self._controller_message = Gtk.Label(label="Loading Profiles…", xalign=0)
         _css(self._controller_message, "dim-label")
-        content.append(self._controller_message)
+        overview.append(self._controller_message)
         add = Gtk.Button(label="Add Library")
         _css(add, "suggested-action")
         add.connect("clicked", self._begin_add)
-        content.append(add)
+        overview.append(add)
+        self._controller_stack.add_named(overview, "libraries")
+        content.append(self._controller_stack)
         self._controller_add = add
         self._controller_focus = add
         self._controller_window.set_content(content)
         if self._controller_loaded:
             self._render_controller(self._controller_views)
+
+    def _controller_active_changed(self, window, _property) -> None:
+        if window.get_is_active():
+            self._controller_was_active = True
+        elif (
+            self._controller_close_on_blur
+            and self._controller_was_active
+            and not self._controller_ignore_blur
+            and not self._add_pending
+        ):
+            self._close_add()
+            window.close()
 
     @staticmethod
     def _clear_box(box) -> None:
@@ -899,17 +941,10 @@ class DesktopApplication(Adw.Application):
             self._submit_upload_refresh(*captured)
 
     def _begin_add(self, _button=None) -> None:
-        if self._add_window is not None:
-            self._add_window.present()
+        if self._add_page is not None:
+            self._controller_stack.set_visible_child_name("add")
             return
-        self._add_window = Adw.ApplicationWindow(
-            application=self,
-            title="Add Library",
-            default_width=520,
-        )
-        self._add_window.connect("close-request", self._add_closed)
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        content.append(Adw.HeaderBar())
         heading = Gtk.Label(label="Connect an Immich Library", xalign=0)
         _css(heading, "title-1")
         content.append(heading)
@@ -956,14 +991,13 @@ class DesktopApplication(Adw.Application):
         self._add_cancel = cancel
         self._add_button = create
         content.append(actions)
-        self._add_window.set_content(content)
-        self._add_window.present()
+        self._add_page = content
+        self._controller_stack.add_named(content, "add")
+        self._controller_stack.set_visible_child_name("add")
 
     def _close_add(self) -> None:
-        window = self._add_window
-        self._add_closed()
-        if window is not None:
-            window.close()
+        if not self._add_closed():
+            self._controller_stack.set_visible_child_name("libraries")
 
     def _add_closed(self, *_arguments) -> bool:
         if self._add_pending:
@@ -972,7 +1006,9 @@ class DesktopApplication(Adw.Application):
             entry = self._add_entries.get(name)
             if entry is not None:
                 entry.set_text("")
-        self._add_window = None
+        if self._add_page is not None:
+            self._controller_stack.remove(self._add_page)
+        self._add_page = None
         self._add_entries = {}
         self._add_enabled = None
         self._add_remote_delete = None
@@ -983,7 +1019,10 @@ class DesktopApplication(Adw.Application):
 
     def _choose_add_mount(self, _button) -> None:
         dialog = Gtk.FileDialog(title="Choose an empty Library folder")
-        dialog.select_folder(self._add_window, None, self._finish_add_mount)
+        self._controller_ignore_blur = True
+        dialog.select_folder(
+            self._controller_window, None, self._finish_add_mount
+        )
 
     def _finish_add_mount(self, dialog, result) -> None:
         try:
@@ -995,6 +1034,8 @@ class DesktopApplication(Adw.Application):
             self._add_message.set_text("")
         except Exception:
             self._add_message.set_text("No Library folder was selected.")
+        finally:
+            self._controller_ignore_blur = False
 
     def _create_add_profile(self, _button) -> None:
         if self._add_pending:

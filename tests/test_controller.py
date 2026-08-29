@@ -250,7 +250,7 @@ class ControllerTest(unittest.TestCase):
             patch("immich_on_demand.controller.run_action", side_effect=RuntimeError),
             patch(
                 "immich_on_demand.controller.time.monotonic",
-                side_effect=(1.0, 1.0, 12.0, 12.0),
+                side_effect=(1.0, 1.0, 602.0, 602.0),
             ),
         ):
             self.assertEqual(inspect_profile(selected).state, ProfileState.ENABLING)

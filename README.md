@@ -224,7 +224,7 @@ systemctl --user restart immich-on-demand@home.service
 
 ## Desktop integration in development
 
-The GTK 4 and libadwaita application starts hidden once per graphical session and keeps one StatusNotifierItem present even when no Library is enabled. Activating the icon opens a compact, theme-adaptive Libraries window. On Niri, it floats below the clicked status icon; other compositors choose the placement. Each row shows the mount path, Immich URL, current state, and the actions valid for that state. The icon menu itself contains only Open, Add, and Quit; Quit closes the controller and does not stop any Profile service.
+The GTK 4 and libadwaita application starts hidden once per graphical session and keeps one StatusNotifierItem present even when no Library is enabled. Activating the icon opens a compact, theme-adaptive panel without window chrome; it closes when focus moves elsewhere. On Niri, it floats below the clicked status icon; other compositors choose the placement. Each row shows the mount path, Immich URL, current state, and the actions valid for that state. The icon menu itself contains only Open, Add, and Quit; Quit closes the controller and does not stop any Profile service.
 
 Open it immediately without waiting for the next login:
 
@@ -232,7 +232,7 @@ Open it immediately without waiting for the next login:
 immich-on-demand-desktop
 ```
 
-Add Library uses the native folder picker to select or create the exact empty Library root. It saves one new Profile and its keys, with Enable after adding checked by default. Enable persists the Profile lifecycle and starts its existing systemd user service. Disable immediately rejects new writes and unmounts, disables future automatic starts, and lets the same service finish any durable Pending uploads in the background. A blocked drain appears as Needs attention and sends a notification that opens the existing Upload controls.
+Add Library opens inside the controller and uses the native folder picker to select or create the exact empty Library root. It saves one new Profile and its keys, with Enable after adding checked by default. Enable persists the Profile lifecycle and starts its existing systemd user service. Disable immediately rejects new writes and unmounts, disables future automatic starts, and lets the same service finish any durable Pending uploads in the background. A blocked drain appears as Needs attention and sends a notification that opens the existing Upload controls.
 
 Remove is available only for a Disabled Profile with an empty, non-quarantined Upload queue. It requires the exact Profile ID and makes no Immich request. It removes that Profile's application-owned configuration, credentials, catalog, recovery data, cache, runtime files, and generated thumbnail records. It deliberately preserves the selected mount directory, system journals, user backups, and Nautilus-owned Starred records.
 

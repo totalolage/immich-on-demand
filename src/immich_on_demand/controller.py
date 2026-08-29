@@ -46,7 +46,7 @@ class ProfileView:
     retryable: bool = True
 
 
-_STATUS_GRACE_SECONDS = 10.0
+_STATUS_GRACE_SECONDS = 600.0
 _status_missing_since: dict[Profile, float] = {}
 
 

@@ -55,7 +55,7 @@ Use `GApplication.send_notification()` for the agreed blocked-drain notification
 ## Focus, accessibility, and placement
 
 - `Activate` calls `present()` and focuses the first actionable row inside the window. On Niri, the application then moves that exact window below the clicked icon. Other compositors receive the normal compact window and choose its placement.
-- The controller is an ordinary decorated GTK 4/libadwaita window, not an unparented popover or layer surface. GTK supplies keyboard focus, Tab traversal, accessible names, roles, theme colors, scaling, and screen-reader integration.
+- The controller is an ordinary GTK 4/libadwaita window, not an unparented popover or layer surface. Status-icon activation hides its chrome and dismisses it on focus loss; launcher activation retains ordinary decorations. GTK supplies keyboard focus, Tab traversal, accessible names, roles, theme colors, scaling, and screen-reader integration.
 - Escape and the window close control dismiss the controller without releasing the application's resident hold. Quit is the only UI action that terminates the process.
 - Repeated activation presents the existing controller window rather than creating another one.
 - Niri's JSON IPC controls the Reference placement. Failure to identify the window or output falls back to Niri's normal fixed-window floating placement without blocking the UI.
