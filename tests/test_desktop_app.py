@@ -820,6 +820,7 @@ class DesktopApplicationTests(unittest.TestCase):
             application._save_message,
         )
         self.assertIn("suggested-action", application._save_button.css_classes)
+        self.assertEqual(application._settings_page.children[0].properties["spacing"], 8)
         select.assert_called_once_with(home)
         application._settings_back.click()
         self.assertEqual(application._controller_stack.visible_name, "libraries")
@@ -833,7 +834,12 @@ class DesktopApplicationTests(unittest.TestCase):
 
         for state, color, sensitive, label in (
             (module.ProfileState.DISABLED, "error", True, "Enable home"),
-            (module.ProfileState.ENABLING, "dim-label", True, "Disable home"),
+            (
+                module.ProfileState.ENABLING,
+                "dim-label",
+                False,
+                "Power unavailable for home",
+            ),
             (module.ProfileState.DISABLING, "dim-label", False, "Power unavailable for home"),
         ):
             with self.subTest(state=state):

@@ -792,8 +792,6 @@ class DesktopApplication(Adw.Application):
         elif view.state in {ProfileState.MOUNTED, ProfileState.OFFLINE}:
             power_label = f"Disable {view.profile.id}"
             power_color = "success"
-        elif view.state is ProfileState.ENABLING:
-            power_label = f"Disable {view.profile.id}"
         power = _icon_button("system-shutdown-symbolic", power_label)
         _css(power, "flat", "circular", power_color)
         if view.state is ProfileState.DISABLED:
@@ -803,7 +801,6 @@ class DesktopApplication(Adw.Application):
         elif view.state in {
             ProfileState.MOUNTED,
             ProfileState.OFFLINE,
-            ProfileState.ENABLING,
         }:
             power.connect(
                 "clicked", lambda _button, selected=view.profile: self._disable(selected)
@@ -1179,7 +1176,7 @@ class DesktopApplication(Adw.Application):
         if self._controller_window is None:
             self._build_controller()
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self._settings_back = _icon_button(
             "go-previous-symbolic", "Back to Libraries"
         )
