@@ -83,6 +83,47 @@ class StatusIconTest(unittest.TestCase):
             ["Open", "Add", "Quit"],
         )
 
+    def test_activation_passes_the_status_icon_coordinates(self) -> None:
+        opened: list[tuple[int | None, int | None]] = []
+
+        class Connection:
+            def register_object(self, *_arguments):
+                return 1
+
+            def unregister_object(self, _registration):
+                pass
+
+        class Parameters:
+            def unpack(self):
+                return 1880, 18
+
+        class Invocation:
+            def return_value(self, _value):
+                pass
+
+        with patch(
+            "immich_on_demand.status_icon.Gio.bus_watch_name_on_connection",
+            return_value=0,
+        ):
+            icon = StatusIcon(
+                Connection(),
+                lambda x, y: opened.append((x, y)),
+                lambda: None,
+                lambda: None,
+            )  # type: ignore[arg-type]
+            icon._item_method(
+                None,
+                None,
+                None,
+                None,
+                "Activate",
+                Parameters(),
+                Invocation(),
+            )
+            icon._actions[1]()
+
+        self.assertEqual(opened, [(1880, 18), (None, None)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -126,6 +126,7 @@ class _ApplicationWindow:
         self.present_count = 0
         self.closed = False
         self.hide_on_close = False
+        self.resizable = True
         self.callbacks = {}
 
     def set_content(self, content) -> None:
@@ -143,6 +144,9 @@ class _ApplicationWindow:
 
     def set_hide_on_close(self, value: bool) -> None:
         self.hide_on_close = value
+
+    def set_resizable(self, value: bool) -> None:
+        self.resizable = value
 
 
 class _Container:
@@ -343,6 +347,7 @@ def _load_desktop_app():
     )
     repository.GLib = types.SimpleNamespace(
         idle_add=idle.idle_add,
+        timeout_add=lambda _milliseconds, callback: idle.idle_add(callback),
         timeout_add_seconds=lambda _seconds, _callback: 9,
         source_remove=lambda _source: None,
         VariantType=types.SimpleNamespace(new=lambda value: value),
@@ -469,11 +474,85 @@ class DesktopApplicationTests(unittest.TestCase):
         )
         status_icon.assert_called_once_with(
             connection,
-            application.do_activate,
+            application._open_controller,
             application._open_add,
             application.quit,
         )
         icon.close.assert_called_once_with()
+
+    def test_status_icon_places_the_fixed_controller_below_it_on_niri(self) -> None:
+        module, idle = _load_desktop_app()
+        completed = module.subprocess.CompletedProcess
+        responses = [
+            completed(
+                [],
+                0,
+                '[{"id":41,"title":"Libraries",'
+                '"app_id":"net.kalny.ImmichOnDemand","pid":1234}]',
+                "",
+            ),
+            completed(
+                [],
+                0,
+                '{"eDP-1":{"logical":{"x":0,"y":0,'
+                '"width":1920,"height":1080}}}',
+                "",
+            ),
+            completed([], 0, "", ""),
+            completed([], 0, "", ""),
+            completed([], 0, "", ""),
+        ]
+        with (
+            mock.patch.object(module.os, "getpid", return_value=1234),
+            mock.patch.dict(module.os.environ, {"NIRI_SOCKET": "/run/user/1/niri"}),
+            mock.patch.object(module.subprocess, "run", side_effect=responses) as run,
+            mock.patch.object(module, "profiles", return_value=()),
+        ):
+            application = module.DesktopApplication()
+            application.do_startup()
+            idle.run_next()
+            application._open_controller(1900, 16)
+            idle.run_next()
+
+        self.assertFalse(application._controller_window.resizable)
+        self.assertEqual(application._controller_window.properties["title"], "Libraries")
+        self.assertEqual(
+            [call.args[0] for call in run.call_args_list],
+            [
+                ["niri", "msg", "--json", "windows"],
+                ["niri", "msg", "--json", "outputs"],
+                [
+                    "niri",
+                    "msg",
+                    "action",
+                    "move-window-to-monitor",
+                    "--id",
+                    "41",
+                    "eDP-1",
+                ],
+                [
+                    "niri",
+                    "msg",
+                    "action",
+                    "move-window-to-floating",
+                    "--id",
+                    "41",
+                ],
+                [
+                    "niri",
+                    "msg",
+                    "action",
+                    "move-floating-window",
+                    "--id",
+                    "41",
+                    "-x",
+                    "1392",
+                    "-y",
+                    "40",
+                ],
+            ],
+        )
+        application.do_shutdown()
 
     def test_controller_renders_path_url_state_and_actions_for_each_profile(self) -> None:
         module, idle = _load_desktop_app()

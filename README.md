@@ -224,7 +224,7 @@ systemctl --user restart immich-on-demand@home.service
 
 ## Desktop integration in development
 
-The GTK 4 and libadwaita application starts hidden once per graphical session and keeps one StatusNotifierItem present even when no Library is enabled. Activating the icon opens a compact, theme-adaptive Libraries window. Each row shows the mount path, Immich URL, current state, and the actions valid for that state. The icon menu itself contains only Open, Add, and Quit; Quit closes the controller and does not stop any Profile service.
+The GTK 4 and libadwaita application starts hidden once per graphical session and keeps one StatusNotifierItem present even when no Library is enabled. Activating the icon opens a compact, theme-adaptive Libraries window. On Niri, it floats below the clicked status icon; other compositors choose the placement. Each row shows the mount path, Immich URL, current state, and the actions valid for that state. The icon menu itself contains only Open, Add, and Quit; Quit closes the controller and does not stop any Profile service.
 
 Open it immediately without waiting for the next login:
 

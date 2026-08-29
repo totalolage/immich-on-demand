@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -36,6 +37,10 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 _APPLICATION_ID = "net.kalny.ImmichOnDemand"
 _PROGRAM_NAME = "immich-on-demand-desktop"
+_CONTROLLER_TITLE = "Libraries"
+_CONTROLLER_WIDTH = 520
+_CONTROLLER_EDGE_GAP = 8
+_CONTROLLER_BELOW_ICON = 24
 _PIN_POLL_SECONDS = 0.5
 _ACTION_WAIT_SECONDS = 300
 _UPLOAD_STATES = frozenset(
@@ -115,6 +120,85 @@ def _relay_result(profile: Profile, name: str) -> None:
         )
     except OSError:
         pass
+
+
+def _place_controller_on_niri(x: int, y: int) -> bool:
+    if "NIRI_SOCKET" not in os.environ:
+        return True
+
+    def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["niri", "msg", *arguments],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=0.5,
+        )
+
+    try:
+        windows = run("--json", "windows")
+        if windows.returncode:
+            return True
+        target = next(
+            (
+                window
+                for window in json.loads(windows.stdout)
+                if window.get("pid") == os.getpid()
+                and window.get("title") == _CONTROLLER_TITLE
+            ),
+            None,
+        )
+        if target is None:
+            return False
+
+        outputs = run("--json", "outputs")
+        if outputs.returncode:
+            return True
+        output_name, logical = next(
+            (
+                (name, output.get("logical"))
+                for name, output in json.loads(outputs.stdout).items()
+                if output.get("logical") is not None
+                and output["logical"]["x"] <= x
+                < output["logical"]["x"] + output["logical"]["width"]
+                and output["logical"]["y"] <= y
+                < output["logical"]["y"] + output["logical"]["height"]
+            ),
+            (None, None),
+        )
+        if output_name is None or logical is None:
+            return True
+
+        local_x = x - logical["x"]
+        local_y = y - logical["y"]
+        left = max(
+            _CONTROLLER_EDGE_GAP,
+            min(
+                local_x - _CONTROLLER_WIDTH + 16,
+                logical["width"] - _CONTROLLER_WIDTH - _CONTROLLER_EDGE_GAP,
+            ),
+        )
+        top = max(_CONTROLLER_EDGE_GAP, local_y + _CONTROLLER_BELOW_ICON)
+        window_id = str(target["id"])
+        for arguments in (
+            ("action", "move-window-to-monitor", "--id", window_id, output_name),
+            ("action", "move-window-to-floating", "--id", window_id),
+            (
+                "action",
+                "move-floating-window",
+                "--id",
+                window_id,
+                "-x",
+                str(left),
+                "-y",
+                str(top),
+            ),
+        ):
+            if run(*arguments).returncode:
+                break
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        pass
+    return True
 
 
 def _described_pin(response: object, uri: str) -> dict[str, object] | None:
@@ -369,6 +453,7 @@ class DesktopApplication(Adw.Application):
         self._controller_focus = None
         self._controller_add = None
         self._controller_poll = 0
+        self._controller_anchor: tuple[int, int, int] | None = None
         self._notified_attention: set[str] = set()
         self._reconciled: set[str] = set()
         self._status_icon = None
@@ -438,7 +523,7 @@ class DesktopApplication(Adw.Application):
 
         self._status_icon = StatusIcon(
             connection,
-            self.do_activate,
+            self._open_controller,
             self._open_add,
             self.quit,
         )
@@ -459,6 +544,23 @@ class DesktopApplication(Adw.Application):
         self._controller_window.present()
         if self._controller_focus is not None:
             self._controller_focus.grab_focus()
+
+    def _open_controller(self, x: int | None, y: int | None) -> None:
+        self.do_activate()
+        if x is None or y is None:
+            return
+        self._controller_anchor = (x, y, 0)
+        GLib.timeout_add(50, self._place_controller)
+
+    def _place_controller(self) -> bool:
+        if self._controller_anchor is None:
+            return False
+        x, y, attempt = self._controller_anchor
+        if _place_controller_on_niri(x, y) or attempt == 9:
+            self._controller_anchor = None
+            return False
+        self._controller_anchor = (x, y, attempt + 1)
+        return True
 
     def do_command_line(self, command_line) -> int:
         arguments = list(command_line.get_arguments())[1:]
@@ -528,10 +630,11 @@ class DesktopApplication(Adw.Application):
     def _build_controller(self) -> None:
         self._controller_window = Adw.ApplicationWindow(
             application=self,
-            title="Immich On-Demand",
-            default_width=520,
+            title=_CONTROLLER_TITLE,
+            default_width=_CONTROLLER_WIDTH,
         )
         self._controller_window.set_hide_on_close(True)
+        self._controller_window.set_resizable(False)
         content = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
             spacing=12,

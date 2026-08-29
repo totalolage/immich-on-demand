@@ -12,7 +12,7 @@ Use no new runtime library. PyGObject already exposes Gio's D-Bus registration A
 
 The requested rich surface cannot be a native status menu. DBusMenu represents a tree of standard or separator items with scalar properties such as one label, icon, enabled state, toggle state, shortcut, and submenu. It has no portable arbitrary-widget, two-line-label, or state-pill contract. [[DBusMenu interface](https://github.com/Alexays/Waybar/blob/0.15.0/protocol/dbus-menu.xml)] [[property model](https://github.com/gnustep/libs-dbuskit/blob/master/Bundles/DBusMenu/com.canonical.dbusmenu.xml#L996-L1219)] The native menu is therefore exactly **Open**, **Add**, and **Quit**. The Profile rows belong in the GTK 4 settings window.
 
-The word **anchored** cannot be a placement guarantee on this stack. StatusNotifierItem supplies only screen coordinates described as hints. GTK 4 removed window move and position APIs because they are not portable across backends, and a `Gtk.Popover` must be attached to a parent widget in the same application. Waybar's icon is owned by another process. [[SNI activation](https://specifications.freedesktop.org/status-notifier-item/latest-single/)] [[GTK 4 migration](https://docs.gtk.org/gtk4/migrating-3to4.html#adapt-to-gtkwindow-api-changes)] [[GtkPopover](https://docs.gtk.org/gtk4/class.Popover.html)] The exact supported behavior is a compact, fixed-natural-size normal window presented by `Gtk.Window.present()`; Niri chooses its placement and whether to grant focus. [[window presentation](https://docs.gtk.org/gtk4/method.Window.present.html)] Exact icon-relative placement would require a separate Reference-only experiment and an additional compositor-specific mechanism; it is not part of the minimal design.
+GTK alone cannot anchor this window. StatusNotifierItem supplies screen coordinates, but GTK 4 removed window move and position APIs because they are not portable across backends, and a `Gtk.Popover` must be attached to a parent widget in the same application. Waybar's icon is owned by another process. [[SNI activation](https://specifications.freedesktop.org/status-notifier-item/latest-single/)] [[GTK 4 migration](https://docs.gtk.org/gtk4/migrating-3to4.html#adapt-to-gtkwindow-api-changes)] [[GtkPopover](https://docs.gtk.org/gtk4/class.Popover.html)] On the Reference Niri session, pass Waybar's activation coordinates to the controller, identify the exact controller window by PID and title through Niri's stable JSON IPC, make it floating, and place it below the icon on that output. [[Niri IPC](https://github.com/YaLTeR/niri/blob/main/docs/wiki/IPC.md)] [[Niri floating windows](https://github.com/YaLTeR/niri/blob/main/docs/wiki/Floating-Windows.md)] The window remains a compact fixed-size normal `Gtk.Window`, with ordinary `present()` placement as the fallback on other compositors. [[window presentation](https://docs.gtk.org/gtk4/method.Window.present.html)]
 
 ## StatusNotifierItem contract
 
@@ -54,11 +54,11 @@ Use `GApplication.send_notification()` for the agreed blocked-drain notification
 
 ## Focus, accessibility, and placement
 
-- `Activate` calls `present()` and focuses the first actionable row inside the window. The compositor may decline to raise or focus it; SNI carries no XDG activation token, only coordinate hints.
+- `Activate` calls `present()` and focuses the first actionable row inside the window. On Niri, the application then moves that exact window below the clicked icon. Other compositors receive the normal compact window and choose its placement.
 - The controller is an ordinary decorated GTK 4/libadwaita window, not an unparented popover or layer surface. GTK supplies keyboard focus, Tab traversal, accessible names, roles, theme colors, scaling, and screen-reader integration.
 - Escape and the window close control dismiss the controller without releasing the application's resident hold. Quit is the only UI action that terminates the process.
 - Repeated activation presents the existing controller window rather than creating another one.
-- Niri controls placement. The first prototype must verify that its normal floating placement is acceptable; exact icon-relative anchoring is not claimed.
+- Niri's JSON IPC controls the Reference placement. Failure to identify the window or output falls back to Niri's normal fixed-window floating placement without blocking the UI.
 
 ## Reference package boundary
 

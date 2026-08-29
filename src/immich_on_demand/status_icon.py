@@ -95,13 +95,17 @@ class StatusIcon:
     def __init__(
         self,
         connection: Gio.DBusConnection,
-        open_controller: Callable[[], None],
+        open_controller: Callable[[int | None, int | None], None],
         add_profile: Callable[[], None],
         quit_controller: Callable[[], None],
     ) -> None:
         self._connection = connection
         self._open = open_controller
-        self._actions = {1: open_controller, 2: add_profile, 3: quit_controller}
+        self._actions = {
+            1: lambda: open_controller(None, None),
+            2: add_profile,
+            3: quit_controller,
+        }
         self._status, self._icon, self._summary = _aggregate(())
         item = Gio.DBusNodeInfo.new_for_xml(_ITEM_XML).interfaces[0]
         menu = Gio.DBusNodeInfo.new_for_xml(_MENU_XML).interfaces[0]
@@ -176,7 +180,7 @@ class StatusIcon:
         invocation,
     ) -> None:
         if method in {"Activate", "SecondaryActivate", "ContextMenu"}:
-            self._open()
+            self._open(*_parameters.unpack())
         invocation.return_value(None)
 
     def _item_property(
