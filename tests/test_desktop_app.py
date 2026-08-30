@@ -727,11 +727,14 @@ class DesktopApplicationTests(unittest.TestCase):
             if isinstance(child, _Button)
         ]
         self.assertEqual(
-            [button.properties.get("label") for button in buttons],
-            [None, "Retry", None],
+            [button.properties.get("icon_name") for button in buttons],
+            ["view-refresh-symbolic", "preferences-system-symbolic"],
         )
-        self.assertFalse(buttons[0].sensitive)
-        self.assertIn("dim-label", buttons[0].css_classes)
+        self.assertEqual(
+            [button.properties["accessible-label"] for button in buttons],
+            ["Retry home", "Settings for home"],
+        )
+        self.assertIn("circular", buttons[0].css_classes)
         application.do_shutdown()
 
     def test_loaded_controller_tabs_add_before_each_rows_actions(self) -> None:
@@ -958,7 +961,7 @@ class DesktopApplicationTests(unittest.TestCase):
         ]
         self.assertEqual(
             [button.properties.get("icon_name") for button in failed_buttons],
-            ["system-shutdown-symbolic", "preferences-system-symbolic"],
+            ["preferences-system-symbolic"],
         )
         application.do_shutdown()
 

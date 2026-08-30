@@ -776,32 +776,36 @@ class DesktopApplication(Adw.Application):
         )
         row.append(state)
         action = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        power_label = f"Power unavailable for {view.profile.id}"
-        power_color = "dim-label"
-        if view.state is ProfileState.DISABLED:
-            power_label = f"Enable {view.profile.id}"
-            power_color = "error"
-        elif view.state in {ProfileState.MOUNTED, ProfileState.OFFLINE}:
-            power_label = f"Disable {view.profile.id}"
-            power_color = "success"
-        power = _icon_button("system-shutdown-symbolic", power_label)
-        _css(power, "flat", "circular", power_color)
-        if view.state is ProfileState.DISABLED:
-            power.connect(
-                "clicked", lambda _button, selected=view.profile: self._enable(selected)
-            )
-        elif view.state in {
-            ProfileState.MOUNTED,
-            ProfileState.OFFLINE,
-        }:
-            power.connect(
-                "clicked", lambda _button, selected=view.profile: self._disable(selected)
-            )
-        else:
-            power.set_sensitive(False)
-        action.append(power)
+        if view.state is not ProfileState.FAILED:
+            power_label = f"Power unavailable for {view.profile.id}"
+            power_color = "dim-label"
+            if view.state is ProfileState.DISABLED:
+                power_label = f"Enable {view.profile.id}"
+                power_color = "error"
+            elif view.state in {ProfileState.MOUNTED, ProfileState.OFFLINE}:
+                power_label = f"Disable {view.profile.id}"
+                power_color = "success"
+            power = _icon_button("system-shutdown-symbolic", power_label)
+            _css(power, "flat", "circular", power_color)
+            if view.state is ProfileState.DISABLED:
+                power.connect(
+                    "clicked", lambda _button, selected=view.profile: self._enable(selected)
+                )
+            elif view.state in {
+                ProfileState.MOUNTED,
+                ProfileState.OFFLINE,
+            }:
+                power.connect(
+                    "clicked", lambda _button, selected=view.profile: self._disable(selected)
+                )
+            else:
+                power.set_sensitive(False)
+            action.append(power)
         if view.state is ProfileState.FAILED and view.retryable:
-            retry = Gtk.Button(label="Retry")
+            retry = _icon_button(
+                "view-refresh-symbolic", f"Retry {view.profile.id}"
+            )
+            _css(retry, "flat", "circular")
             retry.connect(
                 "clicked",
                 lambda _button, selected=view.profile: self._profile_operation(
