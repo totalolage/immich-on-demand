@@ -77,6 +77,7 @@ def _unit_states(profile: Profile) -> tuple[tuple[str, str], ...]:
             "show",
             unit,
             "--property=ActiveState",
+            "--property=SubState",
             "--property=UnitFileState",
         )
         if completed.returncode != 0:
@@ -87,9 +88,10 @@ def _unit_states(profile: Profile) -> tuple[tuple[str, str], ...]:
             for line in completed.stdout.splitlines()
             if "=" in line
         )
-        states.append(
-            (values.get("ActiveState", "failed"), values.get("UnitFileState", "disabled"))
-        )
+        active = values.get("ActiveState", "failed")
+        if active == "activating" and values.get("SubState") == "auto-restart":
+            active = "failed"
+        states.append((active, values.get("UnitFileState", "disabled")))
     return tuple(states)
 
 

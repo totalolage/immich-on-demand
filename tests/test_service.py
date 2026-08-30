@@ -25,6 +25,7 @@ from immich_on_demand.catalog import (
 )
 from immich_on_demand.control import ControlError, send_request, serve_control
 from immich_on_demand.immich import (
+    ImmichAccessError,
     ImmichPageLimitError,
     ImmichResponseError,
     ImmichUnavailableError,
@@ -2307,6 +2308,51 @@ class ServiceTest(unittest.TestCase):
         self.assertLess(downloads, mutations)
         self.assertIn("close:mutation", fakes.events)
 
+    def test_offline_permission_mismatch_is_a_nonretryable_profile_failure(self) -> None:
+        async def scenario(root: Path) -> None:
+            fakes = ServiceFakes(
+                root,
+                block_preview=False,
+                read_validation_error=ImmichUnavailableError("unreachable"),
+                trusted_profile=trusted_profile(),
+            )
+            settings = Settings(
+                "https://photos.example.test",
+                root / "mount",
+                refresh_seconds=3600,
+            )
+
+            errors: list[BaseException] = []
+            finished = trio.Event()
+
+            async def run() -> None:
+                try:
+                    await run_fake_service(fakes, settings)
+                except BaseException as error:
+                    errors.append(error)
+                finally:
+                    finished.set()
+
+            with fakes.patches():
+                async with trio.open_nursery() as nursery:
+                    nursery.start_soon(run)
+                    await fakes.main_started.wait()
+                    fakes.read_validation_error = ImmichAccessError("invalid key")
+                    await fakes.handlers["refresh"]({})  # type: ignore[operator]
+                    with trio.fail_after(1):
+                        await finished.wait()
+                    nursery.cancel_scope.cancel()
+
+            self.assertEqual(len(errors), 1)
+            caught = errors[0]
+            self.assertIsInstance(caught, ProfileError)
+            assert isinstance(caught, ProfileError)
+            self.assertEqual(caught.exit_status, 78)
+            self.assertTrue(fakes.terminated.is_set())
+
+        with tempfile.TemporaryDirectory() as directory:
+            trio.run(scenario, Path(directory))
+
     def test_offline_fallback_rejects_missing_trust_and_authoritative_errors(self) -> None:
         async def scenario(
             root: Path,
@@ -3623,6 +3669,32 @@ class ServiceTest(unittest.TestCase):
                 await run_fake_service(fakes, settings)
 
             self.assertEqual(fakes.clients[1].validations, [MUTATION_PERMISSIONS])
+
+        with tempfile.TemporaryDirectory() as directory:
+            trio.run(scenario, Path(directory))
+
+    def test_permission_mismatch_is_a_nonretryable_profile_failure(self) -> None:
+        async def scenario(root: Path) -> None:
+            fakes = ServiceFakes(
+                root,
+                block_preview=False,
+                mutation_validation_error=ImmichAccessError(
+                    "API key is missing permissions: asset.copy, asset.delete"
+                ),
+            )
+            settings = Settings(
+                "https://photos.example.test",
+                root / "mount",
+                remote_delete=True,
+            )
+            with (
+                fakes.patches(),
+                self.assertRaisesRegex(ProfileError, "API credentials") as caught,
+            ):
+                await run_fake_service(fakes, settings)
+
+            self.assertEqual(caught.exception.exit_status, 78)
+            self.assertNotIn("fuse-init", fakes.events)
 
         with tempfile.TemporaryDirectory() as directory:
             trio.run(scenario, Path(directory))

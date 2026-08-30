@@ -402,6 +402,31 @@ class ControllerTest(unittest.TestCase):
         ):
             self.assertEqual(inspect_profile(selected).state, ProfileState.DISABLING)
 
+    def test_systemd_auto_restart_is_failed_not_enabling(self) -> None:
+        root = Path("/profiles/home")
+        selected = profile(root)
+
+        def run(arguments, **_kwargs):
+            return subprocess.CompletedProcess(
+                arguments,
+                0,
+                "ActiveState=activating\nSubState=auto-restart\nUnitFileState=enabled\n",
+                "",
+            )
+
+        with (
+            patch("immich_on_demand.controller.load", return_value=settings(root)),
+            patch(
+                "immich_on_demand.controller.read_profile_lifecycle",
+                return_value=ProfileLifecycle.ENABLED,
+            ),
+            patch("immich_on_demand.controller.subprocess.run", side_effect=run),
+            patch("immich_on_demand.controller.run_action") as action,
+        ):
+            self.assertEqual(inspect_profile(selected).state, ProfileState.FAILED)
+
+        action.assert_not_called()
+
     def test_enable_and_disable_use_safe_durable_order(self) -> None:
         selected = profile(Path("/profiles/home"))
         events: list[object] = []

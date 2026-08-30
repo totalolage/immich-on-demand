@@ -13,6 +13,7 @@ import httpx
 import trio
 
 from immich_on_demand.immich import (
+    ImmichAccessError,
     ImmichClient,
     ImmichError,
     ImmichPageLimitError,
@@ -887,7 +888,7 @@ class ImmichClientTest(unittest.TestCase):
                 transport=httpx.MockTransport(handler),
             ) as client:
                 with self.assertRaisesRegex(
-                    ImmichError,
+                    ImmichAccessError,
                     "^API key is missing permissions: album.read, person.read$",
                 ):
                     await client.validate()
@@ -909,7 +910,9 @@ class ImmichClientTest(unittest.TestCase):
             async with ImmichClient(
                 "https://photos.example.test", "secret", transport=httpx.MockTransport(handler)
             ) as client:
-                with self.assertRaisesRegex(ImmichError, "unexpected permissions: asset.delete"):
+                with self.assertRaisesRegex(
+                    ImmichAccessError, "unexpected permissions: asset.delete"
+                ):
                     await client.validate()
 
         trio.run(scenario)

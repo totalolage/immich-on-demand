@@ -42,6 +42,10 @@ class ImmichError(RuntimeError):
     pass
 
 
+class ImmichAccessError(ImmichError):
+    pass
+
+
 class ImmichPageLimitError(ImmichError):
     pass
 
@@ -154,7 +158,12 @@ class ImmichClient:
             response.raise_for_status()
         except httpx.HTTPStatusError as error:
             correlation = response.headers.get("x-correlation-id", "missing")
-            raise ImmichError(
+            kind = (
+                ImmichAccessError
+                if response.status_code in {401, 403}
+                else ImmichError
+            )
+            raise kind(
                 f"Immich {method} {path} failed with {response.status_code}; correlation {correlation}"
             ) from error
 
@@ -210,9 +219,13 @@ class ImmichClient:
         missing = required_permissions - permissions
         extra = permissions - required_permissions
         if missing:
-            raise ImmichError(f"API key is missing permissions: {', '.join(sorted(missing))}")
+            raise ImmichAccessError(
+                f"API key is missing permissions: {', '.join(sorted(missing))}"
+            )
         if exact_permissions and extra:
-            raise ImmichError(f"API key has unexpected permissions: {', '.join(sorted(extra))}")
+            raise ImmichAccessError(
+                f"API key has unexpected permissions: {', '.join(sorted(extra))}"
+            )
 
         user_value = await self._json("GET", "users/me")
         owner_id = user_value.get("id")

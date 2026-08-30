@@ -37,6 +37,7 @@ from .content_cache import ContentCache
 from .control import serve_control
 from .filesystem import ImmichFilesystem
 from .immich import (
+    ImmichAccessError,
     ImmichClient,
     ImmichError,
     ImmichPageLimitError,
@@ -1072,7 +1073,10 @@ async def _validate_access(
     *,
     tolerate_mutation_failure: bool = False,
 ) -> tuple[ServerSession, ImmichClient | None, ServerSession | None]:
-    read_session = await read_client.validate()
+    try:
+        read_session = await read_client.validate()
+    except ImmichAccessError as error:
+        raise ProfileError("Profile API credentials are invalid") from error
     try:
         mutation_key = load_api_key(
             settings, purpose="mutation", profile_id=profile.id
@@ -1099,6 +1103,8 @@ async def _validate_access(
     except Exception as error:
         await mutation_client.close()
         if not tolerate_mutation_failure:
+            if isinstance(error, ImmichAccessError):
+                raise ProfileError("Profile API credentials are invalid") from error
             raise
         LOGGER.warning(
             "Upload drain mutation validation failed: %s", type(error).__name__
@@ -1172,6 +1178,9 @@ async def _offline_worker(
                 mutation_clients.remove(mutation_client)
                 await mutation_client.close()
             continue
+        except ProfileError:
+            pyfuse3.terminate()
+            raise
         except Exception as error:
             LOGGER.error("offline revalidation failed: %s", type(error).__name__)
             if mutation_client is not None:
