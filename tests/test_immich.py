@@ -20,6 +20,7 @@ from immich_on_demand.immich import (
     ImmichResponseError,
     ImmichRetryableError,
     ImmichUnavailableError,
+    ImmichUnsupportedVersionError,
     MUTATION_PERMISSIONS,
     READ_PERMISSIONS,
     UPLOAD_PERMISSIONS,
@@ -796,13 +797,19 @@ class ImmichClientTest(unittest.TestCase):
     def test_validates_and_paginates(self) -> None:
         seen_pages: list[int] = []
 
-        def handler(request: httpx.Request) -> httpx.Response:
+        def handler(
+            request: httpx.Request, version: tuple[int, int, int]
+        ) -> httpx.Response:
             self.assertEqual(request.headers["x-api-key"], "secret")
             path = request.url.path
             if path == "/.well-known/immich":
                 return httpx.Response(200, json={"api": {"endpoint": "/api"}})
             if path == "/api/server/version":
-                return httpx.Response(200, json={"major": 3, "minor": 1, "patch": 0})
+                major, minor, patch = version
+                return httpx.Response(
+                    200,
+                    json={"major": major, "minor": minor, "patch": patch, "prerelease": None},
+                )
             if path == "/api/api-keys/me":
                 return httpx.Response(
                     200,
@@ -830,40 +837,51 @@ class ImmichClientTest(unittest.TestCase):
                 )
             raise AssertionError(path)
 
-        async def scenario() -> None:
-            async with ImmichClient(
-                "https://photos.example.test", "secret", transport=httpx.MockTransport(handler)
-            ) as client:
-                session = await client.validate()
-                pages = [page async for page in client.asset_pages(session.owner_id)]
-                self.assertEqual(session.version, "3.1.0")
-                self.assertEqual(session.media_types, frozenset({".jpg", ".mp4"}))
-                self.assertEqual([page[0].id for page in pages], [ASSET_ID, OTHER_ID])
-
-        trio.run(scenario)
-        self.assertEqual(seen_pages, [1, 2])
-
-    def test_rejects_unreviewed_server_version(self) -> None:
-        def handler(request: httpx.Request) -> httpx.Response:
-            responses = {
-                "/.well-known/immich": {"api": {"endpoint": "/api"}},
-                "/api/server/version": {"major": 3, "minor": 1, "patch": 1},
-            }
-            return httpx.Response(200, json=responses[request.url.path])
-
-        async def scenario() -> None:
+        async def scenario(version: tuple[int, int, int]) -> None:
             async with ImmichClient(
                 "https://photos.example.test",
                 "secret",
-                transport=httpx.MockTransport(handler),
+                transport=httpx.MockTransport(lambda request: handler(request, version)),
             ) as client:
-                with self.assertRaisesRegex(
-                    ImmichError,
-                    "server reports 3.1.1",
-                ):
-                    await client.validate()
+                session = await client.validate()
+                pages = [page async for page in client.asset_pages(session.owner_id)]
+                self.assertEqual(session.version, ".".join(map(str, version)))
+                self.assertEqual(session.media_types, frozenset({".jpg", ".mp4"}))
+                self.assertEqual([page[0].id for page in pages], [ASSET_ID, OTHER_ID])
 
-        trio.run(scenario)
+        for version in ((3, 0, 3), (3, 1, 0), (3, 3, 5)):
+            with self.subTest(version=version):
+                seen_pages.clear()
+                trio.run(scenario, version)
+                self.assertEqual(seen_pages, [1, 2])
+
+    def test_rejects_unreviewed_server_version(self) -> None:
+        def handler(
+            request: httpx.Request, version: dict[str, int]
+        ) -> httpx.Response:
+            responses = {
+                "/.well-known/immich": {"api": {"endpoint": "/api"}},
+                "/api/server/version": version,
+            }
+            return httpx.Response(200, json=responses[request.url.path])
+
+        async def scenario(version: dict[str, int], reported: str) -> None:
+            async with ImmichClient(
+                "https://photos.example.test",
+                "secret",
+                transport=httpx.MockTransport(lambda request: handler(request, version)),
+            ) as client:
+                with self.assertRaises(ImmichUnsupportedVersionError) as caught:
+                    await client.validate()
+                self.assertIn(f"server reports {reported}", str(caught.exception))
+
+        for version, reported in (
+            ({"major": 3, "minor": 3, "patch": 6}, "3.3.6"),
+            ({"major": 3, "minor": 3, "patch": 5, "prerelease": 0}, "3.3.5 (prerelease 0)"),
+            ({"major": 3, "minor": 3, "patch": 5, "prerelease": 1}, "3.3.5 (prerelease 1)"),
+        ):
+            with self.subTest(version=version):
+                trio.run(scenario, version, reported)
 
     def test_read_validation_requires_album_and_person_permissions(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:

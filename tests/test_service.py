@@ -29,6 +29,7 @@ from immich_on_demand.immich import (
     ImmichPageLimitError,
     ImmichResponseError,
     ImmichUnavailableError,
+    ImmichUnsupportedVersionError,
     MUTATION_PERMISSIONS,
     ServerSession,
     UploadResult,
@@ -2308,8 +2309,8 @@ class ServiceTest(unittest.TestCase):
         self.assertLess(downloads, mutations)
         self.assertIn("close:mutation", fakes.events)
 
-    def test_offline_permission_mismatch_is_a_nonretryable_profile_failure(self) -> None:
-        async def scenario(root: Path) -> None:
+    def test_offline_invalid_credentials_or_version_is_nonretryable(self) -> None:
+        async def scenario(root: Path, error: Exception) -> None:
             fakes = ServiceFakes(
                 root,
                 block_preview=False,
@@ -2337,7 +2338,7 @@ class ServiceTest(unittest.TestCase):
                 async with trio.open_nursery() as nursery:
                     nursery.start_soon(run)
                     await fakes.main_started.wait()
-                    fakes.read_validation_error = ImmichAccessError("invalid key")
+                    fakes.read_validation_error = error
                     await fakes.handlers["refresh"]({})  # type: ignore[operator]
                     with trio.fail_after(1):
                         await finished.wait()
@@ -2350,8 +2351,44 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(caught.exit_status, 78)
             self.assertTrue(fakes.terminated.is_set())
 
-        with tempfile.TemporaryDirectory() as directory:
-            trio.run(scenario, Path(directory))
+        for error in (
+            ImmichAccessError("invalid key"),
+            ImmichUnsupportedVersionError("server reports 3.3.6"),
+        ):
+            with (
+                self.subTest(error=type(error)),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                trio.run(scenario, Path(directory), error)
+
+    def test_unsupported_version_prevents_startup_even_with_cached_trust(self) -> None:
+        async def scenario(root: Path, mutation: bool, cached: bool) -> None:
+            error = ImmichUnsupportedVersionError("server reports 3.3.6")
+            fakes = ServiceFakes(
+                root,
+                read_validation_error=None if mutation else error,
+                mutation_validation_error=error if mutation else None,
+                trusted_profile=trusted_profile() if cached else None,
+            )
+            settings = Settings("https://photos.example.test", root / "mount")
+            with (
+                fakes.patches(),
+                self.assertRaisesRegex(ProfileError, r"server reports 3\.3\.6") as caught,
+            ):
+                await run_fake_service(fakes, settings)
+
+            self.assertEqual(caught.exception.exit_status, 78)
+            self.assertNotIn("fuse-init", fakes.events)
+            self.assertIn("close:read", fakes.events)
+            if mutation:
+                self.assertIn("close:mutation", fakes.events)
+
+        for mutation, cached in ((False, False), (False, True), (True, True)):
+            with (
+                self.subTest(mutation=mutation, cached=cached),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                trio.run(scenario, Path(directory), mutation, cached)
 
     def test_offline_fallback_rejects_missing_trust_and_authoritative_errors(self) -> None:
         async def scenario(
