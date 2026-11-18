@@ -58,6 +58,10 @@ class ImmichUnavailableError(ImmichError):
     pass
 
 
+class ImmichUnsupportedVersionError(ImmichError):
+    pass
+
+
 class ImmichRetryableError(ImmichError):
     pass
 
@@ -200,13 +204,17 @@ class ImmichClient:
 
         version_value = await self._json("GET", "server/version")
         version_parts = tuple(version_value.get(name) for name in ("major", "minor", "patch"))
-        if any(type(part) is not int for part in version_parts):
+        prerelease = version_value.get("prerelease")
+        if any(type(part) is not int for part in version_parts) or (
+            prerelease is not None and type(prerelease) is not int
+        ):
             raise ImmichError("Immich returned an invalid server version")
         version = ".".join(str(part) for part in version_parts)
-        if version not in SUPPORTED_IMMICH_VERSIONS:
+        if prerelease is not None or version not in SUPPORTED_IMMICH_VERSIONS:
             supported = " or ".join(SUPPORTED_IMMICH_VERSIONS)
-            raise ImmichError(
-                f"Immich {supported} is required, server reports {version}"
+            reported = version if prerelease is None else f"{version} (prerelease {prerelease})"
+            raise ImmichUnsupportedVersionError(
+                f"Immich {supported} is required, server reports {reported}"
             )
 
         key_value = await self._json("GET", "api-keys/me")

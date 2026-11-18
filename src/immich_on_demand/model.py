@@ -9,7 +9,7 @@ from uuid import UUID
 
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-SUPPORTED_IMMICH_VERSIONS = ("3.0.3", "3.1.0")
+SUPPORTED_IMMICH_VERSIONS = ("3.0.3", "3.1.0", "3.3.5")
 
 
 def _truncate_utf8(value: str, limit: int) -> str:

@@ -123,7 +123,7 @@ immich-on-demand --profile home auth-check
 immich-on-demand --profile home auth-check --mutation
 ```
 
-The first `auth-check` validates Immich 3.0.3 or 3.1.0 and the exact read-only permissions. The second command validates the optional mutation key against the configured operations.
+The first `auth-check` verifies the exact read-only permissions on Immich 3.0.3, 3.1.0, or 3.3.5. The second command validates the optional mutation key against the configured operations.
 
 The service creates a missing mount directory. An existing mount directory must be empty, owned by the current user, and not a symbolic link.
 

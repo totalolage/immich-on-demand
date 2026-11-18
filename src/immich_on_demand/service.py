@@ -44,6 +44,7 @@ from .immich import (
     ImmichResponseError,
     ImmichRetryableError,
     ImmichUnavailableError,
+    ImmichUnsupportedVersionError,
     MUTATION_PERMISSIONS,
     READ_PERMISSIONS,
     ServerSession,
@@ -1077,6 +1078,8 @@ async def _validate_access(
         read_session = await read_client.validate()
     except ImmichAccessError as error:
         raise ProfileError("Profile API credentials are invalid") from error
+    except ImmichUnsupportedVersionError as error:
+        raise ProfileError(str(error)) from error
     try:
         mutation_key = load_api_key(
             settings, purpose="mutation", profile_id=profile.id
@@ -1105,6 +1108,8 @@ async def _validate_access(
         if not tolerate_mutation_failure:
             if isinstance(error, ImmichAccessError):
                 raise ProfileError("Profile API credentials are invalid") from error
+            if isinstance(error, ImmichUnsupportedVersionError):
+                raise ProfileError(str(error)) from error
             raise
         LOGGER.warning(
             "Upload drain mutation validation failed: %s", type(error).__name__
