@@ -522,7 +522,6 @@ class NautilusExtensionTests(unittest.TestCase):
             evict = extension.get_file_items([file])[1]
             evict.activate()
             _Subprocess.pending[0].complete()
-            extension.update_file_info(file)
             stale_state = {
                 "uri": uri,
                 "cached": True,
@@ -539,6 +538,35 @@ class NautilusExtensionTests(unittest.TestCase):
             self.assertEqual(_Subprocess.descriptions, [("home", [uri]), ("home", [uri])])
             self.assertEqual(file.emblems, [])
             self.assertEqual(file.invalidations, 2)
+
+    def test_action_refreshes_a_replacement_file_object_at_the_same_uri(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            _module, extension, mount_path = _configured_extension(Path(directory))
+            path = mount_path / "photo.jpg"
+            original = _FileInfo(str(path))
+            extension.get_file_items([original])[1].activate()
+            del original
+
+            replacement = _FileInfo(str(path))
+            uri = replacement.get_uri()
+            extension.update_file_info(replacement)
+            callback, args = _GLib.callbacks.pop(0)
+            callback(*args)
+            _Subprocess.pending[0].complete()
+
+            state = {
+                "uri": uri,
+                "cached": True,
+                "pinned": False,
+                "busy": False,
+                "recoverable": False,
+            }
+            _Subprocess.pending_descriptions[0].finish_description({"items": [state]})
+            self.assertNotIn(("home", uri), extension._cache)
+            _drain_descriptions({"items": [{**state, "cached": False}]})
+            self.assertEqual(_Subprocess.descriptions, [("home", [uri]), ("home", [uri])])
+            self.assertEqual(replacement.invalidations, 2)
+            self.assertFalse(extension._cache[("home", uri)][1]["cached"])
 
     def test_description_batches_are_capped_at_64_uris(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

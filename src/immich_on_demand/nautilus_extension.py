@@ -117,12 +117,16 @@ class NautilusExtension(
 
     def _invalidate(self, profile: Profile, uri: str, file_ref: _FileRef) -> None:
         self._cache.pop((profile.id, uri), None)
-        file = file_ref()
         key = (profile, uri)
+        current_ref = self._pending.get(key) or self._inflight.get(key)
+        file = current_ref() if current_ref is not None else None
+        if file is None:
+            file = file_ref()
+            current_ref = file_ref
         if key in self._inflight:
             self._inflight[key] = None
             if file is not None:
-                self._pending[key] = file_ref
+                self._pending[key] = current_ref
         if file is not None:
             file.invalidate_extension_info()
 
