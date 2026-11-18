@@ -1517,6 +1517,45 @@ class DesktopApplicationTests(unittest.TestCase):
         self.assertEqual(application._message.get_text(), "Refresh requested.")
         application.do_shutdown()
 
+    def test_nautilus_menu_opens_the_profile_settings_and_loads_uploads_on_request(self) -> None:
+        module, _idle = _load_desktop_app()
+        home = _profile("home")
+        with (
+            mock.patch.object(module, "profiles", return_value=(home,)),
+            mock.patch.object(module, "select_profile", return_value=home),
+            mock.patch.object(module, "load", return_value=_settings()),
+        ):
+            application = module.DesktopApplication()
+            with mock.patch.object(application, "_submit_upload_refresh") as refresh:
+                for view in ("settings", "uploads"):
+                    self.assertEqual(
+                        application.do_command_line(
+                            _CommandLine(["desktop", "--profile", "home", "--view", view])
+                        ),
+                        0,
+                    )
+                    self.assertEqual(
+                        application._controller_stack.get_visible_child_name(), "settings"
+                    )
+                refresh.assert_called_once_with(home, application._profile_generation)
+            application.do_shutdown()
+
+    def test_describe_command_returns_json_without_opening_gtk(self) -> None:
+        module, _idle = _load_desktop_app()
+        home = _profile("home")
+        uri = "file:///fixture/photo.jpg"
+        response = {"items": []}
+        with (
+            mock.patch.object(module, "select_profile", return_value=home),
+            mock.patch.object(module, "run_action", mock.AsyncMock(return_value=response)) as action,
+            mock.patch.object(module, "DesktopApplication") as application,
+            mock.patch("builtins.print") as output,
+        ):
+            self.assertEqual(module.main(["--profile", "home", "--describe", uri]), 0)
+        action.assert_awaited_once_with(home, "describe", [uri])
+        application.assert_not_called()
+        output.assert_called_once_with(module.json.dumps(response))
+
     def test_background_command_keeps_application_hidden(self) -> None:
         module, _idle = _load_desktop_app()
         application = module.DesktopApplication()

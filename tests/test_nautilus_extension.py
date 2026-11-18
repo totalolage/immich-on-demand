@@ -9,6 +9,7 @@ import types
 import unittest
 from unittest import mock
 from urllib.parse import unquote, urlsplit
+import weakref
 
 
 class _File:
@@ -36,6 +37,9 @@ class _FileInfo:
         self.directory = directory
         self.emblems: list[str] = []
         self.invalidations = 0
+
+    def weak_ref(self):
+        return weakref.ref(self)
 
     def get_location(self):
         return self.location
@@ -73,15 +77,18 @@ class _MenuItem:
 class _Subprocess:
     calls: list[tuple[list[str], int]] = []
     pending: list["_Subprocess"] = []
+    pending_descriptions: list["_Subprocess"] = []
+    descriptions: list[tuple[str, list[str]]] = []
 
-    def __init__(self) -> None:
+    def __init__(self, argv) -> None:
+        self.argv = argv
         self.callback = None
         self.callback_args = ()
 
     @classmethod
     def new(cls, argv, flags):
         cls.calls.append((list(argv), flags))
-        return cls()
+        return cls(argv)
 
     def wait_async(self, _cancellable, callback, *args) -> None:
         self.callback = callback
@@ -96,6 +103,26 @@ class _Subprocess:
             raise AssertionError("subprocess has no completion callback")
         self.pending.remove(self)
         self.callback(self, object(), *self.callback_args)
+
+    def communicate_utf8_async(self, _input, _cancellable, callback, batch) -> None:
+        command, option, profile, action, *uris = self.argv
+        if (command, option, action) != ("immich-on-demand-desktop", "--profile", "--describe"):
+            raise AssertionError(self.argv)
+        self.descriptions.append((profile, uris))
+        self.callback = callback
+        self.callback_args = (batch,)
+        self.pending_descriptions.append(self)
+
+    def communicate_utf8_finish(self, result):
+        return True, json.dumps(result), None
+
+    def get_successful(self) -> bool:
+        return self.successful
+
+    def finish_description(self, response, *, successful=True) -> None:
+        self.pending_descriptions.remove(self)
+        self.successful = successful
+        self.callback(self, response, *self.callback_args)
 
 
 class _GObjectBase:
@@ -131,31 +158,6 @@ class _OperationResult:
     IN_PROGRESS = 2
 
 
-class _NautilusRuntime:
-    completions: list[tuple[object, object, object, int]] = []
-
-    @classmethod
-    def complete(cls, closure, provider, handle, result) -> None:
-        cls.completions.append((closure, provider, handle, result))
-
-
-class _DeferredThread:
-    created: list["_DeferredThread"] = []
-
-    def __init__(self, *, target, args, daemon: bool) -> None:
-        self.target = target
-        self.args = args
-        self.daemon = daemon
-        self.started = False
-        self.created.append(self)
-
-    def start(self) -> None:
-        self.started = True
-
-    def run(self) -> None:
-        self.target(*self.args)
-
-
 def _load_extension_module():
     gi = types.ModuleType("gi")
     repository = types.ModuleType("gi.repository")
@@ -163,7 +165,7 @@ def _load_extension_module():
     repository.Gio = types.SimpleNamespace(
         File=_File,
         Subprocess=_Subprocess,
-        SubprocessFlags=types.SimpleNamespace(NONE=0),
+        SubprocessFlags=types.SimpleNamespace(NONE=0, STDOUT_PIPE=1),
     )
     repository.GObject = types.SimpleNamespace(GObject=_GObjectBase)
     repository.GLib = types.SimpleNamespace(
@@ -176,7 +178,6 @@ def _load_extension_module():
         MenuItem=_MenuItem,
         MenuProvider=_MenuProvider,
         OperationResult=_OperationResult,
-        info_provider_update_complete_invoke=_NautilusRuntime.complete,
     )
     gi.repository = repository
     sys.modules.pop("immich_on_demand.nautilus_extension", None)
@@ -225,15 +226,15 @@ def _configured_extension(root: Path):
         return module, module.NautilusExtension(), mount_path
 
 
-def _drain_deferred_work() -> None:
-    next_thread = 0
-    while _GLib.callbacks or next_thread < len(_DeferredThread.created):
+def _drain_descriptions(response, *, successful=True) -> None:
+    while _GLib.callbacks or _Subprocess.pending_descriptions:
         if _GLib.callbacks:
             callback, args = _GLib.callbacks.pop(0)
             callback(*args)
-        while next_thread < len(_DeferredThread.created):
-            _DeferredThread.created[next_thread].run()
-            next_thread += 1
+        if _Subprocess.pending_descriptions:
+            _Subprocess.pending_descriptions[0].finish_description(
+                response, successful=successful
+            )
 
 
 def _reset_fakes() -> None:
@@ -241,8 +242,8 @@ def _reset_fakes() -> None:
     _Subprocess.pending.clear()
     _GLib.callbacks.clear()
     _GLib.timeouts.clear()
-    _NautilusRuntime.completions.clear()
-    _DeferredThread.created.clear()
+    _Subprocess.pending_descriptions.clear()
+    _Subprocess.descriptions.clear()
 
 
 class NautilusExtensionTests(unittest.TestCase):
@@ -292,74 +293,55 @@ class NautilusExtensionTests(unittest.TestCase):
                         ],
                         0,
                     ),
-                    (["immich-on-demand-desktop", "--profile", "home"], 0),
-                    (["immich-on-demand-desktop", "--profile", "home"], 0),
+                    (["immich-on-demand-desktop", "--profile", "home", "--view", "uploads"], 0),
+                    (["immich-on-demand-desktop", "--profile", "home", "--view", "settings"], 0),
                 ],
             )
 
-    def test_batched_description_applies_emblems_and_completes_updates(self) -> None:
+    def test_batched_description_invalidates_files_then_applies_cached_emblems(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             module, extension, mount_path = _configured_extension(root)
 
-            provider = object()
-            handles = [object(), object()]
-            closures = [object(), object()]
             files = [
                 _FileInfo(str(mount_path / "first.jpg")),
                 _FileInfo(str(mount_path / "second.jpg")),
             ]
-            describe = mock.AsyncMock(
-                return_value={
-                    "items": [
-                        {
-                            "uri": files[0].get_uri(),
-                            "cached": True,
-                            "pinned": True,
-                            "busy": False,
-                            "recoverable": False,
-                        },
-                        {
-                            "uri": files[1].get_uri(),
-                            "cached": False,
-                            "pinned": False,
-                            "busy": True,
-                            "recoverable": True,
-                        },
-                    ]
-                }
+            response = {
+                "items": [
+                    {
+                        "uri": files[0].get_uri(),
+                        "cached": True,
+                        "pinned": True,
+                        "busy": False,
+                        "recoverable": False,
+                    },
+                    {
+                        "uri": files[1].get_uri(),
+                        "cached": False,
+                        "pinned": False,
+                        "busy": True,
+                        "recoverable": True,
+                    },
+                ]
+            }
+
+            for file in files:
+                self.assertEqual(extension.update_file_info(file), _OperationResult.COMPLETE)
+
+            self.assertEqual(len(_GLib.callbacks), 1)
+            callback, args = _GLib.callbacks.pop(0)
+            self.assertFalse(callback(*args))
+            self.assertEqual(
+                _Subprocess.descriptions,
+                [("home", [file.get_uri() for file in files])],
             )
+            self.assertEqual([file.invalidations for file in files], [0, 0])
+            _Subprocess.pending_descriptions[0].finish_description(response)
 
-            with (
-                mock.patch.object(module, "run_action", describe, create=True),
-                mock.patch("threading.Thread", _DeferredThread),
-            ):
-                for handle, closure, file in zip(handles, closures, files):
-                    self.assertEqual(
-                        extension.update_file_info_full(
-                            provider, handle, closure, file
-                        ),
-                        _OperationResult.IN_PROGRESS,
-                    )
-
-                self.assertEqual(len(_GLib.callbacks), 1)
-                self.assertEqual(_NautilusRuntime.completions, [])
-                callback, args = _GLib.callbacks.pop(0)
-                self.assertFalse(callback(*args))
-                self.assertEqual(len(_DeferredThread.created), 1)
-                self.assertTrue(_DeferredThread.created[0].started)
-                self.assertEqual(describe.await_count, 0)
-
-                _DeferredThread.created[0].run()
-                describe.assert_awaited_once_with(
-                    extension._mounts[0][0],
-                    "describe",
-                    [file.get_uri() for file in files],
-                )
-                self.assertEqual(len(_GLib.callbacks), 1)
-
-                callback, args = _GLib.callbacks.pop(0)
-                self.assertFalse(callback(*args))
+            for file in files:
+                self.assertEqual(file.invalidations, 1)
+                extension.update_file_info(file)
 
             self.assertEqual(
                 files[0].emblems,
@@ -371,13 +353,6 @@ class NautilusExtensionTests(unittest.TestCase):
             self.assertEqual(
                 files[1].emblems,
                 ["immich-on-demand-busy", "immich-on-demand-recoverable"],
-            )
-            self.assertEqual(
-                _NautilusRuntime.completions,
-                [
-                    (closures[0], provider, handles[0], _OperationResult.COMPLETE),
-                    (closures[1], provider, handles[1], _OperationResult.COMPLETE),
-                ],
             )
 
     def test_interleaved_profiles_use_separate_batches_caches_and_actions(
@@ -393,58 +368,35 @@ class NautilusExtensionTests(unittest.TestCase):
                 module = _load_extension_module()
                 extension = module.NautilusExtension()
 
-            provider = object()
             files = [
                 _FileInfo(str(home_mount / "first.jpg")),
                 _FileInfo(str(work_mount / "second.jpg")),
                 _FileInfo(str(home_mount / "third.jpg")),
             ]
             for file in files:
-                extension.update_file_info_full(
-                    provider, object(), object(), file
+                extension.update_file_info(file)
+
+            response = {
+                "items": [
+                    {"uri": file.get_uri(), "cached": True, "pinned": False,
+                     "busy": False, "recoverable": False}
+                    for file in files
+                ]
+            }
+            for indexes in ((0, 2), (1,)):
+                callback, args = _GLib.callbacks.pop(0)
+                callback(*args)
+                _Subprocess.pending_descriptions[0].finish_description(
+                    {"items": [response["items"][index] for index in indexes]}
                 )
-
-            async def describe(profile, action, uris):
-                self.assertEqual(action, "describe")
-                return {
-                    "items": [
-                        {
-                            "uri": uri,
-                            "cached": True,
-                            "pinned": False,
-                            "busy": False,
-                            "recoverable": False,
-                        }
-                        for uri in uris
-                    ]
-                }
-
-            action = mock.AsyncMock(side_effect=describe)
-            with (
-                mock.patch.object(module, "run_action", action),
-                mock.patch("threading.Thread", _DeferredThread),
-            ):
-                _drain_deferred_work()
-
             self.assertEqual(
-                [
-                    (call.args[0].id, call.args[2])
-                    for call in action.await_args_list
-                ],
+                _Subprocess.descriptions,
                 [
                     ("home", [files[0].get_uri(), files[2].get_uri()]),
                     ("work", [files[1].get_uri()]),
                 ],
             )
-            self.assertEqual(len(_DeferredThread.created), 2)
-            self.assertEqual(
-                set(extension._cache),
-                {
-                    ("home", files[0].get_uri()),
-                    ("home", files[2].get_uri()),
-                    ("work", files[1].get_uri()),
-                },
-            )
+            _Subprocess.calls.clear()
 
             work_items = extension.get_background_items(
                 _FileInfo(str(work_mount), directory=True)
@@ -517,124 +469,73 @@ class NautilusExtensionTests(unittest.TestCase):
                 ]
             }
 
-            extension.update_file_info_full(object(), object(), object(), file)
-            callback, args = _GLib.callbacks.pop(0)
-            with (
-                mock.patch("threading.Thread", _DeferredThread),
-                mock.patch.object(
-                    module, "run_action", mock.AsyncMock(return_value=response)
-                ),
-            ):
-                callback(*args)
-                _DeferredThread.created[0].run()
-            callback, args = _GLib.callbacks.pop(0)
-            callback(*args)
+            extension.update_file_info(file)
+            _drain_descriptions(response)
 
             self.assertIn(("home", uri), extension._cache)
-            self.assertEqual(file.invalidations, 0)
+            self.assertEqual(file.invalidations, 1)
+            extension.update_file_info(file)
             self.assertEqual(len(_GLib.timeouts), 1)
             milliseconds, callback, args = _GLib.timeouts.pop(0)
             self.assertEqual(milliseconds, int(module._CACHE_SECONDS * 1000))
             self.assertFalse(callback(*args))
             self.assertNotIn(("home", uri), extension._cache)
-            self.assertEqual(file.invalidations, 1)
+            self.assertEqual(file.invalidations, 2)
 
-    def test_cancel_completes_once_and_removes_the_uri_from_pending_work(self) -> None:
+    def test_pending_descriptions_do_not_keep_nautilus_files_alive(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            module, extension, mount_path = _configured_extension(root)
+            module, extension, mount_path = _configured_extension(Path(directory))
+            file = _FileInfo(str(mount_path / "disappearing.jpg"))
+            uri = file.get_uri()
+            file_ref = weakref.ref(file)
+            extension.update_file_info(file)
+            del file
+            self.assertIsNone(file_ref())
 
-            provider = object()
-            handles = [object(), object()]
-            closures = [object(), object()]
-            files = [
-                _FileInfo(str(mount_path / "cancelled.jpg")),
-                _FileInfo(str(mount_path / "kept.jpg")),
-            ]
-            for handle, closure, file in zip(handles, closures, files):
-                extension.update_file_info_full(provider, handle, closure, file)
-
-            extension.cancel_update(provider, handles[0])
-
-            self.assertEqual(
-                _NautilusRuntime.completions,
-                [(closures[0], provider, handles[0], _OperationResult.COMPLETE)],
-            )
-            describe = mock.AsyncMock(return_value={"items": []})
-            with (
-                mock.patch.object(module, "run_action", describe),
-                mock.patch("threading.Thread", _DeferredThread),
-            ):
-                callback, args = _GLib.callbacks.pop(0)
-                callback(*args)
-                _DeferredThread.created[0].run()
-                describe.assert_awaited_once_with(
-                    extension._mounts[0][0],
-                    "describe",
-                    [files[1].get_uri()],
-                )
-                callback, args = _GLib.callbacks.pop(0)
-                callback(*args)
-
-            self.assertEqual(
-                _NautilusRuntime.completions,
-                [
-                    (closures[0], provider, handles[0], _OperationResult.COMPLETE),
-                    (closures[1], provider, handles[1], _OperationResult.COMPLETE),
-                ],
-            )
+            response = {"items": [
+                {"uri": uri, "cached": True, "pinned": False,
+                 "busy": False, "recoverable": False},
+            ]}
+            _drain_descriptions(response)
+            self.assertTrue(extension._cached_state(extension._mounts[0][0], uri)["cached"])
+            self.assertEqual(extension._inflight, {})
+            self.assertEqual(_GLib.callbacks, [])
 
     def test_description_batches_are_capped_at_64_uris(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             module, extension, mount_path = _configured_extension(root)
 
-            provider = object()
             files = [
                 _FileInfo(str(mount_path / f"asset-{index}.jpg"))
                 for index in range(65)
             ]
             for file in files:
-                extension.update_file_info_full(
-                    provider, object(), object(), file
-                )
+                extension.update_file_info(file)
 
-            describe = mock.AsyncMock(return_value={"items": []})
-            with (
-                mock.patch.object(module, "run_action", describe),
-                mock.patch("threading.Thread", _DeferredThread),
-            ):
-                _drain_deferred_work()
+            _drain_descriptions({"items": []})
 
             self.assertEqual(
-                [len(awaited.args[2]) for awaited in describe.await_args_list],
+                [len(uris) for _profile, uris in _Subprocess.descriptions],
                 [64, 1],
             )
-            self.assertEqual(len(_NautilusRuntime.completions), 65)
+            self.assertFalse(extension._inflight)
 
     def test_description_batches_stay_below_the_control_byte_budget(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             module, extension, mount_path = _configured_extension(root)
 
-            provider = object()
             files = [
                 _FileInfo(str(mount_path / (f"{index}-" + "x" * 1990)))
                 for index in range(40)
             ]
             for file in files:
-                extension.update_file_info_full(
-                    provider, object(), object(), file
-                )
+                extension.update_file_info(file)
 
-            describe = mock.AsyncMock(return_value={"items": []})
-            with (
-                mock.patch.object(module, "run_action", describe),
-                mock.patch("threading.Thread", _DeferredThread),
-            ):
-                _drain_deferred_work()
+            _drain_descriptions({"items": []})
 
-            batches = [awaited.args[2] for awaited in describe.await_args_list]
+            batches = [uris for _profile, uris in _Subprocess.descriptions]
             self.assertGreater(len(batches), 1)
             for uris in batches:
                 frame = json.dumps(
@@ -647,172 +548,75 @@ class NautilusExtensionTests(unittest.TestCase):
                     separators=(",", ":"),
                 ).encode("utf-8") + b"\n"
                 self.assertLess(len(frame), 48 * 1024)
-            self.assertEqual(len(_NautilusRuntime.completions), 40)
+            self.assertFalse(extension._inflight)
 
     def test_recent_description_is_reused_without_another_control_call(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             module, extension, mount_path = _configured_extension(root)
 
-            provider = object()
             first = _FileInfo(str(mount_path / "cached.jpg"))
             uri = first.get_uri()
-            describe = mock.AsyncMock(
-                return_value={
-                    "items": [
-                        {
-                            "uri": uri,
-                            "cached": True,
-                            "pinned": False,
-                            "busy": False,
-                            "recoverable": False,
-                        }
-                    ]
-                }
-            )
-            with (
-                mock.patch.object(module, "run_action", describe),
-                mock.patch("threading.Thread", _DeferredThread),
-                mock.patch.object(
-                    module.time, "monotonic", side_effect=[100.0, 101.0]
-                ),
-            ):
-                extension.update_file_info_full(provider, object(), object(), first)
-                callback, args = _GLib.callbacks.pop(0)
-                callback(*args)
-                _DeferredThread.created[0].run()
-                callback, args = _GLib.callbacks.pop(0)
-                callback(*args)
+            response = {
+                "items": [
+                    {"uri": uri, "cached": True, "pinned": False,
+                     "busy": False, "recoverable": False},
+                ]
+            }
+            with mock.patch.object(module.time, "monotonic", side_effect=[100.0, 101.0]):
+                extension.update_file_info(first)
+                _drain_descriptions(response)
 
                 repeated = _FileInfo(str(mount_path / "cached.jpg"))
-                self.assertEqual(
-                    extension.update_file_info_full(
-                        provider, object(), object(), repeated
-                    ),
-                    _OperationResult.COMPLETE,
-                )
+                self.assertEqual(extension.update_file_info(repeated), _OperationResult.COMPLETE)
 
             self.assertEqual(repeated.emblems, ["immich-on-demand-cached"])
-            self.assertEqual(describe.await_count, 1)
+            self.assertEqual(len(_Subprocess.descriptions), 1)
             self.assertEqual(_GLib.callbacks, [])
 
-            expired_handle = object()
-            expired_closure = object()
             with mock.patch.object(module.time, "monotonic", return_value=103.0):
                 self.assertEqual(
-                    extension.update_file_info_full(
-                        provider,
-                        expired_handle,
-                        expired_closure,
-                        _FileInfo(str(mount_path / "cached.jpg")),
-                    ),
-                    _OperationResult.IN_PROGRESS,
+                    extension.update_file_info(repeated), _OperationResult.COMPLETE
                 )
-            extension.cancel_update(provider, expired_handle)
-            callback, args = _GLib.callbacks.pop(0)
-            self.assertFalse(callback(*args))
+            self.assertEqual(len(_GLib.callbacks), 1)
 
-    def test_worker_failure_and_inflight_cancel_both_complete_fail_open(self) -> None:
+    def test_describe_failure_does_not_invalidate_or_retry_the_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            module, extension, mount_path = _configured_extension(root)
+            module, extension, mount_path = _configured_extension(Path(directory))
+            file = _FileInfo(str(mount_path / "failed.jpg"))
+            extension.update_file_info(file)
 
-            provider = object()
-            handles = [object(), object()]
-            closures = [object(), object()]
-            files = [
-                _FileInfo(str(mount_path / "cancelled.jpg")),
-                _FileInfo(str(mount_path / "failed.jpg")),
-            ]
-            for handle, closure, file in zip(handles, closures, files):
-                extension.update_file_info_full(provider, handle, closure, file)
+            _drain_descriptions(None, successful=False)
 
-            describe = mock.AsyncMock(side_effect=RuntimeError("private path"))
-            with (
-                mock.patch.object(module, "run_action", describe),
-                mock.patch("threading.Thread", _DeferredThread),
-            ):
-                callback, args = _GLib.callbacks.pop(0)
-                callback(*args)
-                extension.cancel_update(provider, handles[0])
-                _DeferredThread.created[0].run()
-                callback, args = _GLib.callbacks.pop(0)
-                callback(*args)
+            self.assertEqual(file.invalidations, 0)
+            self.assertEqual(extension._inflight, {})
+            self.assertEqual(_GLib.callbacks, [])
 
-            self.assertEqual(files[0].emblems, [])
-            self.assertEqual(files[1].emblems, [])
-            self.assertEqual(
-                _NautilusRuntime.completions,
-                [
-                    (closures[0], provider, handles[0], _OperationResult.COMPLETE),
-                    (closures[1], provider, handles[1], _OperationResult.COMPLETE),
-                ],
-            )
-
-    def test_worker_start_failure_completes_the_batch_fail_open(self) -> None:
+    def test_describe_start_failure_clears_the_inflight_uris(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            _module, extension, mount_path = _configured_extension(root)
-
-            provider = object()
-            handle = object()
-            closure = object()
-            extension.update_file_info_full(
-                provider,
-                handle,
-                closure,
-                _FileInfo(str(mount_path / "photo.jpg")),
-            )
+            _module, extension, mount_path = _configured_extension(Path(directory))
+            file = _FileInfo(str(mount_path / "photo.jpg"))
+            extension.update_file_info(file)
 
             with mock.patch(
-                "threading.Thread", side_effect=RuntimeError("thread unavailable")
+                 __name__ + "._Subprocess.new", side_effect=RuntimeError("helper unavailable")
             ):
                 callback, args = _GLib.callbacks.pop(0)
                 self.assertFalse(callback(*args))
 
-            self.assertEqual(
-                _NautilusRuntime.completions,
-                [(closure, provider, handle, _OperationResult.COMPLETE)],
-            )
+            self.assertEqual(file.invalidations, 0)
+            self.assertEqual(extension._inflight, {})
             self.assertEqual(_GLib.callbacks, [])
 
     def test_outside_mount_and_oversized_uri_complete_without_control_work(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            module, extension, mount_path = _configured_extension(root)
-
-            provider = object()
-            outside = _FileInfo(str(root / "outside.jpg"))
-            self.assertEqual(
-                extension.update_file_info_full(
-                    provider, object(), object(), outside
-                ),
-                _OperationResult.COMPLETE,
-            )
-
-            oversized = _FileInfo(str(mount_path / ("x" * (48 * 1024))))
-            closure = object()
-            handle = object()
-            self.assertEqual(
-                extension.update_file_info_full(
-                    provider, handle, closure, oversized
-                ),
-                _OperationResult.IN_PROGRESS,
-            )
-            describe = mock.AsyncMock()
-            with (
-                mock.patch.object(module, "run_action", describe),
-                mock.patch("threading.Thread", _DeferredThread),
-            ):
-                callback, args = _GLib.callbacks.pop(0)
-                self.assertFalse(callback(*args))
-
-            self.assertEqual(_DeferredThread.created, [])
-            describe.assert_not_awaited()
-            self.assertEqual(
-                _NautilusRuntime.completions,
-                [(closure, provider, handle, _OperationResult.COMPLETE)],
-            )
+            _module, extension, mount_path = _configured_extension(root)
+            for path in (root / "outside.jpg", mount_path / ("x" * (48 * 1024))):
+                self.assertEqual(
+                    extension.update_file_info(_FileInfo(str(path))),
+                    _OperationResult.COMPLETE,
+                )
             self.assertEqual(_GLib.callbacks, [])
 
     def test_one_mounted_file_can_be_evicted_without_shell_parsing(self) -> None:

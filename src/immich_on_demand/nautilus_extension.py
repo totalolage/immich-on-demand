@@ -1,16 +1,12 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from collections.abc import Callable
 import gi
 import json
 from pathlib import Path
-import threading
 import time
 
-import trio
-
-from .desktop import run_action
 from .profiles import Profile, profiles
 from .settings import load
 
@@ -33,15 +29,7 @@ _EMBLEMS = (
 )
 
 
-@dataclass(slots=True)
-class _Update:
-    profile: Profile
-    provider: object
-    handle: object
-    closure: object
-    file: object
-    uri: str
-    completed: bool = False
+_FileRef = Callable[[], Nautilus.FileInfo | None]
 
 
 def _load_mounts() -> tuple[tuple[Profile, object], ...]:
@@ -88,15 +76,14 @@ class NautilusExtension(
     def __init__(self) -> None:
         super().__init__()
         self._mounts = _load_mounts()
-        self._pending: list[_Update] = []
-        self._inflight: list[_Update] = []
+        self._pending: dict[tuple[Profile, str], _FileRef] = {}
+        self._inflight: dict[tuple[Profile, str], _FileRef] = {}
         self._idle_source = None
-        # ponytail: one worker preserves request order; add a pool only if UI latency demands it.
-        self._worker_active = False
         self._cache: OrderedDict[
             tuple[str, str], tuple[float, dict[str, bool]]
         ] = OrderedDict()
         self._busy_refreshes: set[tuple[str, str]] = set()
+
     def _profile(self, candidate) -> Profile | None:
         for profile, mount in self._mounts:
             if candidate.equal(mount) or candidate.has_prefix(mount):
@@ -112,30 +99,29 @@ class NautilusExtension(
         except Exception:
             return
         if invalidate is not None:
-            uri, file = invalidate
+            uri, file_ref = invalidate
             try:
                 process.wait_async(
-                    None, self._action_finished, (profile, uri, file)
+                    None, self._action_finished, (profile, uri, file_ref)
                 )
             except Exception:
-                self._invalidate(profile, uri, file)
+                self._invalidate(profile, uri, file_ref)
 
     def _action_finished(self, process, result, invalidate) -> None:
-        profile, uri, file = invalidate
+        profile, uri, file_ref = invalidate
         try:
             process.wait_finish(result)
         except Exception:
             pass
-        self._invalidate(profile, uri, file)
+        self._invalidate(profile, uri, file_ref)
 
-    def _invalidate(self, profile: Profile, uri: str, file) -> None:
+    def _invalidate(self, profile: Profile, uri: str, file_ref: _FileRef) -> None:
         self._cache.pop((profile.id, uri), None)
-        try:
+        file = file_ref()
+        if file is not None:
             file.invalidate_extension_info()
-        except Exception:
-            pass
 
-    def _schedule_refresh(self, profile: Profile, uri: str, file) -> None:
+    def _schedule_refresh(self, profile: Profile, uri: str, file_ref: _FileRef) -> None:
         key = (profile.id, uri)
         if key in self._busy_refreshes:
             return
@@ -146,24 +132,27 @@ class NautilusExtension(
                 self._refresh_state,
                 profile,
                 uri,
-                file,
+                file_ref,
             )
         except Exception:
             self._busy_refreshes.discard(key)
 
-    def _refresh_state(self, profile: Profile, uri: str, file) -> bool:
+    def _refresh_state(self, profile: Profile, uri: str, file_ref: _FileRef) -> bool:
         self._busy_refreshes.discard((profile.id, uri))
-        self._invalidate(profile, uri, file)
+        self._invalidate(profile, uri, file_ref)
         return False
 
     def _activate_refresh(self, _item, profile: Profile) -> None:
         self._launch(profile, "--action", "refresh")
 
     def _activate_settings(self, _item, profile: Profile) -> None:
-        self._launch(profile)
+        self._launch(profile, "--view", "settings")
+
+    def _activate_uploads(self, _item, profile: Profile) -> None:
+        self._launch(profile, "--view", "uploads")
 
     def _activate_evict(
-        self, _item, profile: Profile, uri: str, file
+        self, _item, profile: Profile, uri: str, file_ref: _FileRef
     ) -> None:
         self._launch(
             profile,
@@ -171,11 +160,11 @@ class NautilusExtension(
             "evict",
             "--uri",
             uri,
-            invalidate=(uri, file),
+            invalidate=(uri, file_ref),
         )
 
     def _activate_pin(
-        self, _item, profile: Profile, action: str, uri: str, file
+        self, _item, profile: Profile, action: str, uri: str, file_ref: _FileRef
     ) -> None:
         self._launch(
             profile,
@@ -183,10 +172,10 @@ class NautilusExtension(
             action,
             "--uri",
             uri,
-            invalidate=(uri, file),
+            invalidate=(uri, file_ref),
         )
         if action == "pin":
-            self._schedule_refresh(profile, uri, file)
+            self._schedule_refresh(profile, uri, file_ref)
 
     @staticmethod
     def _menu_item(name: str, label: str, callback, profile: Profile):
@@ -205,7 +194,7 @@ class NautilusExtension(
             self._menu_item(
                 "uploads",
                 "Manage Pending Uploads",
-                self._activate_settings,
+                self._activate_uploads,
                 profile,
             ),
             self._menu_item(
@@ -225,20 +214,21 @@ class NautilusExtension(
             return []
         uri = file.get_uri()
         state = self._cached_state(profile, uri)
+        file_ref = file.weak_ref()
         pinned = state is not None and state["pinned"]
         action = "unpin" if pinned else "pin"
         pin = Nautilus.MenuItem(
             name="ImmichOnDemand::pin",
             label="Unpin" if action == "unpin" else "Pin for Offline Use",
         )
-        pin.connect("activate", self._activate_pin, profile, action, uri, file)
+        pin.connect("activate", self._activate_pin, profile, action, uri, file_ref)
         if pinned and state is not None and not state["cached"] and not state["busy"]:
             retry = Nautilus.MenuItem(
                 name="ImmichOnDemand::retry-pin",
                 label="Retry Pinned Download",
             )
             retry.connect(
-                "activate", self._activate_pin, profile, "pin", uri, file
+                "activate", self._activate_pin, profile, "pin", uri, file_ref
             )
             return [retry, pin]
         if pinned:
@@ -247,7 +237,7 @@ class NautilusExtension(
             name="ImmichOnDemand::evict",
             label="Evict Local Copy",
         )
-        evict.connect("activate", self._activate_evict, profile, uri, file)
+        evict.connect("activate", self._activate_evict, profile, uri, file_ref)
         return [pin, evict]
 
     def _cached_state(
@@ -264,7 +254,7 @@ class NautilusExtension(
         self._cache.move_to_end(key)
         return state
 
-    def update_file_info_full(self, provider, handle, closure, file):
+    def update_file_info(self, file):
         profile = self._profile(file.get_location())
         if profile is None:
             return Nautilus.OperationResult.COMPLETE
@@ -273,95 +263,60 @@ class NautilusExtension(
             return Nautilus.OperationResult.COMPLETE
         state = self._cached_state(profile, uri)
         if state is not None:
-            try:
-                self._apply_state(file, state)
-            except Exception:
-                pass
-            return Nautilus.OperationResult.COMPLETE
-        self._pending.append(
-            _Update(profile, provider, handle, closure, file, uri)
-        )
-        if self._idle_source is None and not self._worker_active:
-            self._idle_source = GLib.idle_add(self._start_batch)
-        return Nautilus.OperationResult.IN_PROGRESS
-
-    def cancel_update(self, provider, handle) -> None:
-        for updates in (self._pending, self._inflight):
-            for update in updates:
-                if update.provider == provider and update.handle == handle:
-                    if updates is self._pending:
-                        updates.remove(update)
-                    self._complete(update)
-                    return
+            self._apply_state(file, state)
+            if state["busy"]:
+                self._schedule_refresh(profile, uri, file.weak_ref())
+        elif _describe_request_size([uri]) < _MAX_BATCH_BYTES:
+            # nautilus-python 4.2 does not set the async operation handle.
+            # Finish this call and invalidate live files after the query returns.
+            key = (profile, uri)
+            if key in self._inflight:
+                self._inflight[key] = file.weak_ref()
+            else:
+                self._pending[key] = file.weak_ref()
+                if self._idle_source is None and not self._inflight:
+                    self._idle_source = GLib.idle_add(self._start_batch)
+        return Nautilus.OperationResult.COMPLETE
 
     def _start_batch(self) -> bool:
         self._idle_source = None
-        if not self._pending or self._worker_active:
-            return False
-        profile = self._pending[0].profile
+        profile, _uri = next(iter(self._pending))
         uris: list[str] = []
-        for update in self._pending:
-            if update.profile != profile:
+        for pending_profile, uri in self._pending:
+            if pending_profile != profile:
                 continue
-            if update.uri in uris:
-                continue
-            candidate = [*uris, update.uri]
+            candidate = [*uris, uri]
             if (
                 len(candidate) > _MAX_BATCH_URIS
                 or _describe_request_size(candidate) >= _MAX_BATCH_BYTES
             ):
                 break
             uris = candidate
-        if not uris:
-            oversized_uri = self._pending[0].uri
-            oversized = [
-                update
-                for update in self._pending
-                if update.profile == profile and update.uri == oversized_uri
-            ]
-            self._pending = [
-                update
-                for update in self._pending
-                if not (
-                    update.profile == profile and update.uri == oversized_uri
-                )
-            ]
-            for update in oversized:
-                self._complete(update)
-            if self._pending:
-                self._idle_source = GLib.idle_add(self._start_batch)
-            return False
-        selected = set(uris)
-        batch = [
-            update
-            for update in self._pending
-            if update.profile == profile and update.uri in selected
-        ]
-        self._pending = [
-            update
-            for update in self._pending
-            if not (update.profile == profile and update.uri in selected)
-        ]
-        self._inflight = batch
-        self._worker_active = True
+        for uri in uris:
+            key = (profile, uri)
+            self._inflight[key] = self._pending.pop(key)
         try:
-            threading.Thread(
-                target=self._describe,
-                args=(batch, profile, uris),
-                daemon=True,
-            ).start()
+            process = Gio.Subprocess.new(
+                [_DESKTOP_CLIENT, "--profile", profile.id, "--describe", *uris],
+                Gio.SubprocessFlags.STDOUT_PIPE,
+            )
+            process.communicate_utf8_async(
+                None, None, self._description_finished, (profile, uris)
+            )
         except Exception:
-            return self._finish_batch(batch, None)
+            return self._finish_batch(profile, uris, None)
         return False
 
-    def _describe(
-        self, batch: list[_Update], profile: Profile, uris: list[str]
-    ) -> None:
+    def _description_finished(self, process, result, batch) -> None:
+        profile, uris = batch
+        response = None
         try:
-            response = trio.run(run_action, profile, "describe", uris)
+            success, output, _stderr = process.communicate_utf8_finish(result)
+            if success and process.get_successful():
+                response = json.loads(output)
         except Exception:
-            response = None
-        GLib.idle_add(self._finish_batch, batch, response)
+            pass
+        self._finish_batch(profile, uris, response)
 
     @staticmethod
     def _states(response: object, uris: list[str]) -> dict[str, dict[str, bool]]:
@@ -389,51 +344,28 @@ class NautilusExtension(
         return result
 
     @staticmethod
-    def _complete(update: _Update) -> None:
-        if update.completed:
-            return
-        update.completed = True
-        try:
-            Nautilus.info_provider_update_complete_invoke(
-                update.closure,
-                update.provider,
-                update.handle,
-                Nautilus.OperationResult.COMPLETE,
-            )
-        except Exception:
-            pass
-
-    @staticmethod
     def _apply_state(file, state: dict[str, bool]) -> None:
         for name, emblem in _EMBLEMS:
             if state[name]:
                 file.add_emblem(emblem)
 
-    def _finish_batch(self, batch: list[_Update], response: object) -> bool:
-        states = self._states(response, [update.uri for update in batch])
+    def _finish_batch(
+        self, profile: Profile, uris: list[str], response: object
+    ) -> bool:
+        states = self._states(response, uris)
         expires = time.monotonic() + _CACHE_SECONDS
-        profile = batch[0].profile
         for uri, state in states.items():
             key = (profile.id, uri)
             self._cache[key] = (expires, state)
             self._cache.move_to_end(key)
         while len(self._cache) > _MAX_CACHE_ITEMS:
             self._cache.popitem(last=False)
-        for update in batch:
-            try:
-                state = states.get(update.uri)
-                if state is not None and not update.completed:
-                    self._apply_state(update.file, state)
-                    if state["busy"]:
-                        self._schedule_refresh(
-                            update.profile, update.uri, update.file
-                        )
-            except Exception:
-                pass
-            finally:
-                self._complete(update)
-        self._inflight = []
-        self._worker_active = False
+        inflight = self._inflight
+        self._inflight = {}
+        for uri in states:
+            file = inflight[profile, uri]()
+            if file is not None:
+                file.invalidate_extension_info()
         if self._pending and self._idle_source is None:
             self._idle_source = GLib.idle_add(self._start_batch)
         return False

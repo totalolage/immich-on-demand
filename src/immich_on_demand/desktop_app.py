@@ -510,6 +510,7 @@ class DesktopApplication(Adw.Application):
             return 0
         profile = None
         result = None
+        view = None
         try:
             if arguments:
                 if len(arguments) < 2 or arguments[0] != "--profile":
@@ -517,19 +518,28 @@ class DesktopApplication(Adw.Application):
                 profile = select_profile(arguments[1])
                 remaining = arguments[2:]
                 if remaining:
-                    if (
-                        len(remaining) != 2
-                        or remaining[0] != "--result"
-                        or remaining[1] not in _RESULT_MESSAGES
-                    ):
+                    if len(remaining) != 2:
                         raise ValueError
-                    result = remaining[1]
+                    option, value = remaining
+                    if option == "--result" and value in _RESULT_MESSAGES:
+                        result = value
+                    elif option == "--view" and value in {"settings", "uploads"}:
+                        view = value
+                    else:
+                        raise ValueError
         except (RuntimeError, ValueError):
             self.activate()
             self._message.set_text("Invalid desktop action.")
             return 2
         self.activate()
         if profile is not None:
+            if view is not None:
+                opened = (
+                    self._open_uploads(profile)
+                    if view == "uploads"
+                    else self._open_settings(profile)
+                )
+                return 0 if opened else 2
             if (
                 result is not None
                 and self._profile is not None
@@ -863,24 +873,25 @@ class DesktopApplication(Adw.Application):
             profile, disable_profile, f"Disabling {profile.id}…"
         )
 
-    def _open_settings(self, profile: Profile) -> None:
+    def _open_settings(self, profile: Profile) -> bool:
         if self._settings_page is None:
             self._build_window()
         if not self._choose_profile(profile):
             if self._controller_message is not None:
                 self._controller_message.set_text("Library is not available.")
-            return
+            return False
         self._controller_stack.set_visible_child_name("settings")
         self._present_controller(self._controller_close_on_blur)
+        return True
 
     def _close_settings(self, _button=None) -> None:
         self._controller_stack.set_visible_child_name("libraries")
 
-    def _open_uploads(self, profile: Profile) -> None:
-        self._open_settings(profile)
-        captured = self._capture_profile()
-        if captured is not None:
-            self._submit_upload_refresh(*captured)
+    def _open_uploads(self, profile: Profile) -> bool:
+        if not self._open_settings(profile):
+            return False
+        self._submit_upload_refresh(profile, self._profile_generation)
+        return True
 
     def _begin_add(self, _button=None) -> None:
         if self._add_page is not None:
@@ -1720,6 +1731,18 @@ class DesktopApplication(Adw.Application):
 
 def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
+    if (
+        len(arguments) >= 3
+        and arguments[0] == "--profile"
+        and arguments[2] == "--describe"
+    ):
+        try:
+            profile = select_profile(arguments[1])
+            response = trio.run(run_action, profile, "describe", arguments[3:])
+        except (OSError, RuntimeError, ValueError):
+            return 1
+        print(json.dumps(response))
+        return 0
     if (
         len(arguments) >= 3
         and arguments[0] == "--profile"
