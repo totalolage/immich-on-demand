@@ -396,6 +396,14 @@ class NautilusExtensionTests(unittest.TestCase):
                     ("work", [files[1].get_uri()]),
                 ],
             )
+            self.assertEqual(
+                set(extension._cache),
+                {
+                    ("home", files[0].get_uri()),
+                    ("work", files[1].get_uri()),
+                    ("home", files[2].get_uri()),
+                },
+            )
             _Subprocess.calls.clear()
 
             work_items = extension.get_background_items(
@@ -482,24 +490,55 @@ class NautilusExtensionTests(unittest.TestCase):
             self.assertNotIn(("home", uri), extension._cache)
             self.assertEqual(file.invalidations, 2)
 
-    def test_pending_descriptions_do_not_keep_nautilus_files_alive(self) -> None:
+    def test_discarded_files_do_not_delay_the_next_live_description(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            module, extension, mount_path = _configured_extension(Path(directory))
-            file = _FileInfo(str(mount_path / "disappearing.jpg"))
-            uri = file.get_uri()
-            file_ref = weakref.ref(file)
-            extension.update_file_info(file)
-            del file
-            self.assertIsNone(file_ref())
+            _module, extension, mount_path = _configured_extension(Path(directory))
+            for number in range(128):
+                file = _FileInfo(str(mount_path / f"discarded-{number}.jpg"))
+                file_ref = weakref.ref(file)
+                extension.update_file_info(file)
+                del file
+                self.assertIsNone(file_ref())
 
-            response = {"items": [
-                {"uri": uri, "cached": True, "pinned": False,
-                 "busy": False, "recoverable": False},
-            ]}
-            _drain_descriptions(response)
-            self.assertTrue(extension._cached_state(extension._mounts[0][0], uri)["cached"])
+            live_file = _FileInfo(str(mount_path / "live.jpg"))
+            extension.update_file_info(live_file)
+            _drain_descriptions({"items": []})
+            self.assertEqual(_Subprocess.descriptions, [("home", [live_file.get_uri()])])
+
+            extension.update_file_info(_FileInfo(str(mount_path / "discarded.jpg")))
+            _drain_descriptions({"items": []})
+            self.assertEqual(len(_Subprocess.descriptions), 1)
             self.assertEqual(extension._inflight, {})
             self.assertEqual(_GLib.callbacks, [])
+
+    def test_evict_completion_discards_an_older_description(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            _module, extension, mount_path = _configured_extension(Path(directory))
+            file = _FileInfo(str(mount_path / "photo.jpg"))
+            uri = file.get_uri()
+            extension.update_file_info(file)
+            callback, args = _GLib.callbacks.pop(0)
+            callback(*args)
+            evict = extension.get_file_items([file])[1]
+            evict.activate()
+            _Subprocess.pending[0].complete()
+            extension.update_file_info(file)
+            stale_state = {
+                "uri": uri,
+                "cached": True,
+                "pinned": False,
+                "busy": False,
+                "recoverable": False,
+            }
+            _Subprocess.pending_descriptions[0].finish_description({"items": [stale_state]})
+            self.assertNotIn(("home", uri), extension._cache)
+            self.assertEqual(file.invalidations, 1)
+
+            _drain_descriptions({"items": [{**stale_state, "cached": False}]})
+            extension.update_file_info(file)
+            self.assertEqual(_Subprocess.descriptions, [("home", [uri]), ("home", [uri])])
+            self.assertEqual(file.emblems, [])
+            self.assertEqual(file.invalidations, 2)
 
     def test_description_batches_are_capped_at_64_uris(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

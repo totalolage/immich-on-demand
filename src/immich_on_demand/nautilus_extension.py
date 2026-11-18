@@ -77,7 +77,7 @@ class NautilusExtension(
         super().__init__()
         self._mounts = _load_mounts()
         self._pending: dict[tuple[Profile, str], _FileRef] = {}
-        self._inflight: dict[tuple[Profile, str], _FileRef] = {}
+        self._inflight: dict[tuple[Profile, str], _FileRef | None] = {}
         self._idle_source = None
         self._cache: OrderedDict[
             tuple[str, str], tuple[float, dict[str, bool]]
@@ -118,6 +118,11 @@ class NautilusExtension(
     def _invalidate(self, profile: Profile, uri: str, file_ref: _FileRef) -> None:
         self._cache.pop((profile.id, uri), None)
         file = file_ref()
+        key = (profile, uri)
+        if key in self._inflight:
+            self._inflight[key] = None
+            if file is not None:
+                self._pending[key] = file_ref
         if file is not None:
             file.invalidate_extension_info()
 
@@ -270,7 +275,7 @@ class NautilusExtension(
             # nautilus-python 4.2 does not set the async operation handle.
             # Finish this call and invalidate live files after the query returns.
             key = (profile, uri)
-            if key in self._inflight:
+            if self._inflight.get(key) is not None:
                 self._inflight[key] = file.weak_ref()
             else:
                 self._pending[key] = file.weak_ref()
@@ -280,9 +285,15 @@ class NautilusExtension(
 
     def _start_batch(self) -> bool:
         self._idle_source = None
-        profile, _uri = next(iter(self._pending))
+        profile: Profile | None = None
+        abandoned: list[tuple[Profile, str]] = []
         uris: list[str] = []
-        for pending_profile, uri in self._pending:
+        for (pending_profile, uri), file_ref in self._pending.items():
+            if file_ref() is None:
+                abandoned.append((pending_profile, uri))
+                continue
+            if profile is None:
+                profile = pending_profile
             if pending_profile != profile:
                 continue
             candidate = [*uris, uri]
@@ -292,6 +303,10 @@ class NautilusExtension(
             ):
                 break
             uris = candidate
+        for key in abandoned:
+            del self._pending[key]
+        if profile is None:
+            return False
         for uri in uris:
             key = (profile, uri)
             self._inflight[key] = self._pending.pop(key)
@@ -354,18 +369,21 @@ class NautilusExtension(
     ) -> bool:
         states = self._states(response, uris)
         expires = time.monotonic() + _CACHE_SECONDS
+        inflight = self._inflight
+        self._inflight = {}
         for uri, state in states.items():
+            file_ref = inflight[profile, uri]
+            if file_ref is None:
+                continue
+            file = file_ref()
+            if file is None:
+                continue
             key = (profile.id, uri)
             self._cache[key] = (expires, state)
             self._cache.move_to_end(key)
+            file.invalidate_extension_info()
         while len(self._cache) > _MAX_CACHE_ITEMS:
             self._cache.popitem(last=False)
-        inflight = self._inflight
-        self._inflight = {}
-        for uri in states:
-            file = inflight[profile, uri]()
-            if file is not None:
-                file.invalidate_extension_info()
         if self._pending and self._idle_source is None:
             self._idle_source = GLib.idle_add(self._start_batch)
         return False
